@@ -43,9 +43,11 @@ Click the tray icon with the left or the right mouse button to open the menu.
 | Menu item | What it does |
 | --- | --- |
 | Away (lid hibernates) | Closing the lid hibernates. Idle standby turns into hibernate after 20 minutes. The network is off in standby. |
-| Keep Working > For 20 minutes, 1 hour, 2 hours, 3 hours | Closing the lid does nothing. The laptop does not go to sleep. The screen still turns off on its normal timer. |
+| Keep Working > For 20 minutes, 1 hour, 2 hours, 3 hours | Closing the lid does nothing. The laptop does not go to sleep. The screen still turns off on its normal timer. To keep the screen on, use Keep screen on. |
 | Keep Working > Until I switch back | The same as above, with no time limit. |
 | Auto (follow Claude and busy tools) | Keep Working while a Claude Code session or another tool is busy. Away when all are quiet. See [How Auto decides](#how-auto-decides). |
+| Keep screen on > For 30 minutes, 1 hour, 2 hours, 4 hours, Until I switch back, Custom time... | The screen does not turn off, so Windows does not lock it. This works with Away, Keep Working and Auto. See [Keep the screen on](#keep-the-screen-on). |
+| Keep screen on > Turn off | The screen turns off on its normal timer again. |
 | Dashboard columns > (column) | Ticks or clears a column of the agent dashboard. A recent card in a ticked column keeps Auto awake. See [Choose the dashboard columns](#choose-the-dashboard-columns). |
 | Restart Explorer | Restarts Explorer, the Start menu, and search. The hotkey is Ctrl+Alt+Shift+E. |
 | Release stuck keys | Sends a key-up for each key that Windows reports as down. See [Release stuck keys](#release-stuck-keys). |
@@ -76,6 +78,33 @@ When the timer ends, the app goes back to Away. When Auto sees that the work is 
 - If the laptop wakes from hibernate or standby, the app does not hibernate it again at once. The Away timers apply instead.
 
 On battery, the charge can fall to 15% or less in Keep Working. Then the app goes back to Away and hibernates the laptop with the same idle rules. Auto does not go back to Keep Working while the charge stays at 15% or less. Windows also hibernates the laptop at 2% by itself.
+
+### Keep the screen on
+
+Windows turns off the screen after a time with no keyboard or mouse input. If Windows asks you to sign in after the screen turns off, the screen also locks. A screen reader test, for example an NVDA test with Guidepup, fails at the lock screen. Keep screen on prevents this.
+
+1. Open the tray menu and point to **Keep screen on**.
+2. Click a time, or click **Until I switch back**.
+3. For a different time, click **Custom time...**, type the number of minutes, and press Enter. The minimum is 1 minute. The maximum is 1440 minutes (24 hours). If you type a number out of this range, the app uses the nearest limit.
+
+The menu marks your choice, and the Keep screen on item shows the time that is left. The tooltip starts with "Screen on".
+
+Keep screen on stops:
+
+- When the time ends. A note tells you.
+- When you click **Keep screen on > Turn off**.
+- On battery, when the charge falls to 15% or less. A note tells you.
+- When the app stops.
+
+Keep screen on is separate from Away, Keep Working and Auto. A change of mode does not stop it. Some rules apply:
+
+- Keep screen on also stops idle sleep.
+- Keep screen on does not change the lid. In Away, closing the lid still hibernates the laptop. Use Keep Working or Auto too if you close the lid.
+- After Keep Working ends, the app hibernates the laptop when nobody uses it. While Keep screen on is on, the app waits. When Keep screen on stops, the idle rules apply again.
+- Windows+L still locks the screen.
+- Keep screen on does not stop a screen saver. If your screen saver asks for a sign-in, it can still lock the screen.
+
+Keep screen on changes no setting in the power plan. It sends a "display required" request to Windows. Windows removes the request when the app stops, also after a crash.
 
 ### How Auto decides
 
@@ -308,7 +337,7 @@ The app records the original values to `%LOCALAPPDATA%\Hibearnate\baseline.json`
 | File | Purpose |
 | --- | --- |
 | `Hibearnate.ps1` | The tray app. |
-| `Hibearnate.cs` | Native helpers: power settings, hotkeys, lid and display events, Claude Code activity, stuck keys. |
+| `Hibearnate.cs` | Native helpers: power settings, the requests that keep the system and the screen on, hotkeys, lid and display events, Claude Code activity, stuck keys. |
 | `BearIcon.ps1` | Draws the bear for the tray and for the shortcut icon. |
 | `Busy.ps1` | Tells Auto that a tool is busy, for a time limit. |
 | `restart-commands.example.json` | The first content of your list of restart commands. |

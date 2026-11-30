@@ -22,6 +22,10 @@
     a tool that reports, and a Claude session uses about as little CPU while
     the model generates as it does idle (only tool runs show up).
 
+    Keep screen on, next to any of the three: a "display required" request
+    for a chosen time, so the display does not turn off and the session does
+    not lock (for screen reader test runs). It writes no power setting.
+
     The tray's "Dashboard columns" submenu edits which dashboard columns
     count as busy. The dashboard stores that choice and makes the decision;
     this app only reads the column list and writes the setting.
@@ -55,6 +59,8 @@ $Config = @{
     AwaySleepAfterDcSeconds = 5 * 60   # idle on battery before standby (unchanged)
     HibernateAfterSeconds   = 20 * 60  # time in standby before hibernate
     KeepWorkingChoices      = @(20, 60, 120, 180, 0)  # minutes; 0 = until switched back
+    ScreenOnChoices         = @(30, 60, 120, 240, 0)  # Keep screen on, minutes; 0 = until switched back
+    ScreenOnMaxMinutes      = 1440     # upper limit of "Custom time..."
     PollSeconds             = 10       # short, so spawn detection sees brief tool commands
     AutoMaxMinutes          = 180      # cap on one continuous Auto keep-awake stretch
     AutoQuietMinutes        = 10       # Auto waits this long with no busy signal before Away
@@ -131,9 +137,13 @@ function Format-Span([TimeSpan]$Span) {
 
 function Format-Minutes([int]$Minutes) {
     if ($Minutes -le 0) { return 'until I switch back' }
-    if ($Minutes -lt 60) { return "$Minutes minutes" }
-    if ($Minutes -eq 60) { return '1 hour' }
-    return '{0} hours' -f ($Minutes / 60)
+    # "Custom time..." can give any whole number, so no fractional hours.
+    $hours = [int][math]::Floor($Minutes / 60)
+    $rest = $Minutes % 60
+    $parts = @()
+    if ($hours -eq 1) { $parts += '1 hour' } elseif ($hours -gt 1) { $parts += "$hours hours" }
+    if ($rest -eq 1) { $parts += '1 minute' } elseif ($rest -gt 1) { $parts += "$rest minutes" }
+    return $parts -join ' '
 }
 
 # Records the settings this app changes, as they were before its first run, so
@@ -641,6 +651,11 @@ $State = @{
     LeaseProblems   = ''          # lease file problems at the last Auto poll, to log changes
     DashboardError  = ''          # why the last column read failed, to log changes
     PendingHibernate = $false
+    # Keep screen on: separate from Mode, so it works with Away, Keep Working
+    # and Auto. Only an execution-state request, never a power-plan write.
+    ScreenOn        = $false
+    ScreenUntil     = $null       # [datetime] for a timed Keep screen on
+    ScreenMinutes   = 0           # the choice, so the menu can mark it (0 = until switched back)
 }
 
 $Activity = New-Object Hibearnate.ClaudeActivity 'claude.exe'
@@ -691,6 +706,9 @@ function Update-Tray {
         }
     }
     if ($State.NoBaseline) { $text = 'Hibearnate: originals not recorded, no changes made' }
+    # Prefixed, not appended: the truncation below cuts the end, and this is
+    # the part that answers "will my test run lock?".
+    if ($State.ScreenOn) { $text = 'Screen on. ' + $text }
     # NotifyIcon throws on tooltip text longer than 63 characters.
     if ($text.Length -gt 63) { $text = $text.Substring(0, 63) }
     $Tray.Text = $text
@@ -710,6 +728,22 @@ function Update-Tray {
         elseif ($State.KeepUntil) { 'Keep Working ({0} left)' -f (Format-Span ($State.KeepUntil - (Get-Date))) }
         else { 'Keep Working (until switched back)' }
     $MenuAuto.Checked = $State.Mode -eq 'Auto'
+
+    # A preset is marked when it was the choice; any other number came from
+    # "Custom time...", so that item is marked instead.
+    $presetChosen = $Config.ScreenOnChoices -contains $State.ScreenMinutes
+    foreach ($item in $MenuScreen.DropDownItems) {
+        if ($item -is [System.Windows.Forms.ToolStripSeparator]) { continue }
+        $item.Checked = $State.ScreenOn -and $(
+            if ($item.Tag -is [int]) { $item.Tag -eq $State.ScreenMinutes }
+            elseif ($item.Tag -eq 'custom') { -not $presetChosen }
+            else { $false })
+    }
+    $MenuScreenOff.Enabled = $State.ScreenOn
+    $MenuScreen.Checked = $State.ScreenOn
+    $MenuScreen.Text = if (-not $State.ScreenOn) { 'Keep screen on' }
+        elseif ($State.ScreenUntil) { 'Keep screen on ({0} left)' -f (Format-Span ($State.ScreenUntil - (Get-Date))) }
+        else { 'Keep screen on (until switched back)' }
 }
 
 function Show-Note([string]$Text) {
@@ -816,6 +850,10 @@ function Get-EffectiveIdle {
 
 function Test-PendingHibernate {
     if (-not $State.PendingHibernate -or $State.Effective -ne 'Away') { return }
+    # Keep screen on means someone needs the session as it is (for example a
+    # screen reader test run that sends no real input). Keep the hibernate
+    # pending; it is checked again when Keep screen on ends.
+    if ($State.ScreenOn) { return }
     $idle = Get-EffectiveIdle
     $lidClosed = $Window.LidOpen -eq $false
     if ($idle.TotalSeconds -lt 60) {
@@ -920,6 +958,124 @@ function Test-Battery {
     Complete-Work "Battery at $percent%"
 }
 
+# ---------------------------------------------------------------- keep screen on
+
+# Holds a "display required" request, so the display does not turn off on its
+# timer, and the session does not lock when Windows requires sign-in at
+# display off. Writes no power setting: nothing to restore, and Windows drops
+# the request when the process ends, so no exit path needs to undo it.
+function Enter-ScreenOn([int]$Minutes) {
+    [Hibearnate.PowerSettings]::KeepDisplayOn($true)
+    $State.ScreenOn = $true
+    $State.ScreenUntil = if ($Minutes -gt 0) { (Get-Date).AddMinutes($Minutes) } else { $null }
+    $State.ScreenMinutes = $Minutes
+    Write-Log "Keep screen on: $(Format-Minutes $Minutes)"
+    Show-Note $(if ($Minutes -gt 0) { "The screen stays on for $(Format-Minutes $Minutes)." }
+        else { 'The screen stays on until you turn this off.' })
+    Update-Tray
+}
+
+function Exit-ScreenOn([string]$Why, [string]$Note) {
+    if (-not $State.ScreenOn) { return }
+    [Hibearnate.PowerSettings]::KeepDisplayOn($false)
+    $State.ScreenOn = $false
+    $State.ScreenUntil = $null
+    $State.ScreenMinutes = 0
+    Write-Log "Keep screen on ended: $Why"
+    if ($Note) { Show-Note $Note }
+    Update-Tray
+}
+
+# Called by every poll. Ends a timed Keep screen on, and ends any Keep screen
+# on at the battery floor: a lit display drains the battery fastest.
+function Test-ScreenOn {
+    if (-not $State.ScreenOn) { return }
+    if ($State.ScreenUntil -and (Get-Date) -ge $State.ScreenUntil) {
+        Exit-ScreenOn 'time ended' 'Keep screen on ended. The screen turns off on its normal timer again.'
+        return
+    }
+    $percent = Get-LowBattery
+    if ($null -ne $percent) {
+        Exit-ScreenOn "battery at $percent%" "Battery at $percent%. Keep screen on ended."
+    }
+}
+
+# Asks for a number of minutes. Returns the number, or $null on Cancel.
+# Modal on the UI thread; ShowDialog pumps messages, so the poll, the exit
+# event and WM_ENDSESSION still run. The NumericUpDown keeps the value in
+# range (it changes a typed value outside the range to the nearest limit).
+function Read-ScreenOnMinutes {
+    $form = New-Object System.Windows.Forms.Form
+    try {
+        $form.Text = 'Keep screen on'
+        $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+        $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+        $form.MinimizeBox = $false
+        $form.MaximizeBox = $false
+        $form.ShowInTaskbar = $true   # so Alt+Tab finds it if it opens behind a window
+        $form.TopMost = $true
+        $form.AutoSize = $true
+        $form.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+        $form.Padding = New-Object System.Windows.Forms.Padding 12
+
+        $layout = New-Object System.Windows.Forms.FlowLayoutPanel
+        $layout.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
+        $layout.AutoSize = $true
+        $layout.WrapContents = $false
+
+        # The label comes right before the field in tab order, so its
+        # mnemonic (Alt+M) moves to the field, and screen readers use it as
+        # the field's name. AccessibleName says the same for safety.
+        $label = New-Object System.Windows.Forms.Label
+        $label.Text = "&Minutes (1 to $($Config.ScreenOnMaxMinutes)):"
+        $label.AutoSize = $true
+        $label.TabIndex = 0
+
+        $number = New-Object System.Windows.Forms.NumericUpDown
+        $number.Minimum = 1
+        $number.Maximum = $Config.ScreenOnMaxMinutes
+        $number.Value = 90
+        $number.Width = 120
+        $number.TabIndex = 1
+        $number.AccessibleName = "Minutes (1 to $($Config.ScreenOnMaxMinutes))"
+        # Focus goes to the edit box inside the NumericUpDown (an UpDownEdit,
+        # a TextBox), not to the NumericUpDown itself, so name that box too.
+        foreach ($child in $number.Controls) {
+            if ($child -is [System.Windows.Forms.TextBox]) { $child.AccessibleName = $number.AccessibleName }
+        }
+
+        $buttons = New-Object System.Windows.Forms.FlowLayoutPanel
+        $buttons.AutoSize = $true
+        $buttons.TabIndex = 2
+        $ok = New-Object System.Windows.Forms.Button
+        $ok.Text = 'OK'
+        $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $cancel = New-Object System.Windows.Forms.Button
+        $cancel.Text = 'Cancel'
+        $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        $buttons.Controls.AddRange(@($ok, $cancel))
+
+        $layout.Controls.AddRange(@($label, $number, $buttons))
+        $form.Controls.Add($layout)
+        $form.AcceptButton = $ok
+        $form.CancelButton = $cancel
+        # Start in the field with its text selected, so typing replaces it.
+        # Handlers use the sender, not variables of this function: they run
+        # later, from the message loop.
+        $form.ActiveControl = $number
+        $number.add_Enter({ param($s, $e) $s.Select(0, $s.Text.Length) })
+        # A tray click gives this process the foreground, but the form must
+        # take it, or the keyboard and NVDA stay in the old window.
+        $form.add_Shown({ param($s, $e) $s.Activate() })
+
+        if ($form.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return $null }
+        # Reading Value validates text the user typed but did not commit.
+        return [int]$number.Value
+    } finally {
+        $form.Dispose()
+    }
+}
+
 # The poll timer does not run while the machine hibernates or sits in standby
 # (Windows pauses desktop apps there), so a long gap since the last check means
 # the machine just woke. Called before anything decides on idle time: by every
@@ -961,6 +1117,7 @@ function Invoke-Poll {
         Update-AutoMode
     }
     Test-Battery
+    Test-ScreenOn   # before the hibernate check, which waits while the screen is kept on
     Test-PendingHibernate
     Update-Tray
     # Not while the menu is open: the rebuild disposes the submenu items under
@@ -1279,6 +1436,31 @@ foreach ($minutes in $Config.KeepWorkingChoices) {
 $MenuAuto = New-Object System.Windows.Forms.ToolStripMenuItem 'Auto (follow Claude and busy tools)'
 $MenuAuto.add_Click({ try { Enter-Auto } catch { Write-Log "ERROR: $_" } })
 
+# Keep screen on works next to the three modes above, not as a fourth mode.
+$MenuScreen = New-Object System.Windows.Forms.ToolStripMenuItem 'Keep screen on'
+foreach ($minutes in $Config.ScreenOnChoices) {
+    $item = New-Object System.Windows.Forms.ToolStripMenuItem ('For ' + (Format-Minutes $minutes))
+    if ($minutes -le 0) { $item.Text = 'Until I switch back' }
+    $item.Tag = [int]$minutes
+    $item.add_Click({ param($s, $e) try { Enter-ScreenOn ([int]$s.Tag) } catch { Write-Log "ERROR: $_" } })
+    [void]$MenuScreen.DropDownItems.Add($item)
+}
+$MenuScreenCustom = New-Object System.Windows.Forms.ToolStripMenuItem 'Custom time...'
+$MenuScreenCustom.Tag = 'custom'
+$MenuScreenCustom.add_Click({
+    try {
+        $minutes = Read-ScreenOnMinutes
+        if ($null -ne $minutes) { Enter-ScreenOn $minutes }
+    } catch { Write-Log "ERROR: $_" }
+})
+$MenuScreenOff = New-Object System.Windows.Forms.ToolStripMenuItem 'Turn off'
+$MenuScreenOff.Tag = 'off'
+$MenuScreenOff.add_Click({
+    try { Exit-ScreenOn 'manual' 'Keep screen on is off. The screen turns off on its normal timer.' } catch { Write-Log "ERROR: $_" }
+})
+[void]$MenuScreen.DropDownItems.AddRange(@(
+    $MenuScreenCustom, (New-Object System.Windows.Forms.ToolStripSeparator), $MenuScreenOff))
+
 # Which dashboard columns keep Auto awake (#12). Filled by Sync-DashboardMenu
 # each time the menu opens, so a new or renamed column shows without a
 # restart. The dashboard holds the setting and decides what is busy; this
@@ -1421,6 +1603,8 @@ $MenuExit.add_Click({ Stop-App 'menu' })
 
 [void]$Menu.Items.AddRange(@(
     $MenuAway, $MenuKeep, $MenuAuto,
+    (New-Object System.Windows.Forms.ToolStripSeparator),
+    $MenuScreen,
     (New-Object System.Windows.Forms.ToolStripSeparator)))
 if ($Config.DashboardBase) {
     [void]$Menu.Items.AddRange(@($MenuDashboard, (New-Object System.Windows.Forms.ToolStripSeparator)))
@@ -1536,6 +1720,7 @@ try {
         } catch { Write-Log "ERROR: $_" }
     }
     [Hibearnate.PowerSettings]::KeepSystemAwake($false)
+    [Hibearnate.PowerSettings]::KeepDisplayOn($false)  # Windows drops it at exit anyway
     $Tray.Visible = $false
     $Tray.Dispose()
     $mutex.ReleaseMutex()

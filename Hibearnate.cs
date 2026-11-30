@@ -43,6 +43,13 @@ namespace Hibearnate
 
         private const uint ES_CONTINUOUS = 0x80000000;
         private const uint ES_SYSTEM_REQUIRED = 0x00000001;
+        private const uint ES_DISPLAY_REQUIRED = 0x00000002;
+
+        // Each SetThreadExecutionState call replaces the thread's flags, so
+        // Keep Working and Keep screen on share one call through ApplyRequests.
+        // Without that, leaving Keep Working would also end Keep screen on.
+        private static bool systemRequired;
+        private static bool displayRequired;
 
         private static void Check(uint result, string call)
         {
@@ -110,7 +117,30 @@ namespace Hibearnate
         // automatically if the process dies, so a crash cannot leave it stuck on.
         public static void KeepSystemAwake(bool on)
         {
-            SetThreadExecutionState(on ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) : ES_CONTINUOUS);
+            systemRequired = on;
+            ApplyRequests();
+        }
+
+        // Holds a "display required" request (plus "system required", since a
+        // screen that stays on is pointless on a sleeping machine). It resets
+        // the display idle timer, so the display does not turn off, and the
+        // session does not lock when sign-in is required at display off. It
+        // writes no power setting, and Windows drops it when the process dies.
+        // It does not stop a screen saver.
+        public static void KeepDisplayOn(bool on)
+        {
+            displayRequired = on;
+            ApplyRequests();
+        }
+
+        // Must run on the thread that made the earlier calls (the tray's UI
+        // thread): the request belongs to the calling thread.
+        private static void ApplyRequests()
+        {
+            uint flags = ES_CONTINUOUS;
+            if (systemRequired || displayRequired) { flags |= ES_SYSTEM_REQUIRED; }
+            if (displayRequired) { flags |= ES_DISPLAY_REQUIRED; }
+            SetThreadExecutionState(flags);
         }
     }
 
