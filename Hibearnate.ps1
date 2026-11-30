@@ -965,6 +965,14 @@ function Test-Battery {
 # display off. Writes no power setting: nothing to restore, and Windows drops
 # the request when the process ends, so no exit path needs to undo it.
 function Enter-ScreenOn([int]$Minutes) {
+    # Test-ScreenOn would end it at the next poll, after a second note. Say
+    # it once instead, as Update-AutoMode does for Keep Working.
+    $percent = Get-LowBattery
+    if ($null -ne $percent) {
+        Write-Log "Keep screen on not started: battery at $percent%"
+        Show-Note "Battery at $percent%. Keep screen on did not start."
+        return
+    }
     [Hibearnate.PowerSettings]::KeepDisplayOn($true)
     $State.ScreenOn = $true
     $State.ScreenUntil = if ($Minutes -gt 0) { (Get-Date).AddMinutes($Minutes) } else { $null }

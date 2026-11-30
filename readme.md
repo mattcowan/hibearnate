@@ -46,7 +46,7 @@ Click the tray icon with the left or the right mouse button to open the menu.
 | Keep Working > For 20 minutes, 1 hour, 2 hours, 3 hours | Closing the lid does nothing. The laptop does not go to sleep. The screen still turns off on its normal timer. To keep the screen on, use Keep screen on. |
 | Keep Working > Until I switch back | The same as above, with no time limit. |
 | Auto (follow Claude and busy tools) | Keep Working while a Claude Code session or another tool is busy. Away when all are quiet. See [How Auto decides](#how-auto-decides). |
-| Keep screen on > For 30 minutes, 1 hour, 2 hours, 4 hours, Until I switch back, Custom time... | The screen does not turn off, so Windows does not lock it. This works with Away, Keep Working and Auto. See [Keep the screen on](#keep-the-screen-on). |
+| Keep screen on > For 30 minutes, 1 hour, 2 hours, 4 hours, Until I switch back, Custom time... | The screen does not turn off on its timer. Thus, the lock that starts when the screen turns off does not occur. This works with Away, Keep Working and Auto. See [Keep the screen on](#keep-the-screen-on). |
 | Keep screen on > Turn off | The screen turns off on its normal timer again. |
 | Dashboard columns > (column) | Ticks or clears a column of the agent dashboard. A recent card in a ticked column keeps Auto awake. See [Choose the dashboard columns](#choose-the-dashboard-columns). |
 | Restart Explorer | Restarts Explorer, the Start menu, and search. The hotkey is Ctrl+Alt+Shift+E. |
@@ -81,7 +81,7 @@ On battery, the charge can fall to 15% or less in Keep Working. Then the app goe
 
 ### Keep the screen on
 
-Windows turns off the screen after a time with no keyboard or mouse input. If Windows asks you to sign in after the screen turns off, the screen also locks. A screen reader test, for example an NVDA test with Guidepup, fails at the lock screen. Keep screen on prevents this.
+Windows turns off the screen after a time with no keyboard or mouse input. If Windows asks you to sign in after the screen turns off, the screen also locks. A screen reader test, for example an NVDA test with Guidepup, fails at the lock screen. Keep screen on stops the screen timer, so this lock does not occur. Other locks still occur. See the list below.
 
 1. Open the tray menu and point to **Keep screen on**.
 2. Click a time, or click **Until I switch back**.
@@ -98,8 +98,9 @@ Keep screen on stops:
 
 Keep screen on is separate from Away, Keep Working and Auto. A change of mode does not stop it. Some rules apply:
 
-- Keep screen on also stops idle sleep.
-- Keep screen on does not change the lid. In Away, closing the lid still hibernates the laptop. Use Keep Working or Auto too if you close the lid.
+- Keep screen on also stops idle sleep. On battery, the screen stays on until the charge falls to 15%. Do not leave **Until I switch back** on when you do not use the laptop.
+- If the charge is already at 15% or less on battery, Keep screen on does not start. A note tells you.
+- Keep screen on does not change the lid. In Away, closing the lid still hibernates the laptop. If you close the lid, use Keep Working too. Auto prevents the lid hibernate only while it keeps the laptop awake.
 - After Keep Working ends, the app hibernates the laptop when nobody uses it. While Keep screen on is on, the app waits. When Keep screen on stops, the idle rules apply again.
 - Windows+L still locks the screen.
 - Keep screen on does not stop a screen saver. If your screen saver asks for a sign-in, it can still lock the screen.
