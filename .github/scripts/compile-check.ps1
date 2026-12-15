@@ -30,11 +30,13 @@ if ($PSVersionTable.PSVersion.Major -ne 5) {
     throw "Run this in Windows PowerShell 5.1 (powershell.exe), not $($PSVersionTable.PSVersion): 5.1 is the target."
 }
 
-$root = (& git -C $Root rev-parse --show-toplevel).Trim()
+# A new name, not $root: PowerShell variable names ignore case, so $root
+# would overwrite the $Root parameter.
+$repoRoot = (& git -C $Root rev-parse --show-toplevel).Trim()
 if ($LASTEXITCODE -ne 0) { throw "Not a git repository: $Root" }
-$files = @(& git -C $root ls-files -- '*.ps1' '*.cs' | ForEach-Object { Join-Path $root $_ })
+$files = @(& git -C $repoRoot ls-files -- '*.ps1' '*.cs' | ForEach-Object { Join-Path $repoRoot $_ })
 if ($files.Count -eq 0) { throw 'No .ps1 or .cs files found: the file list is wrong.' }
-"Checking $($files.Count) files in $root"
+"Checking $($files.Count) files in $repoRoot"
 
 # 1. ASCII only (tab, CR, LF and printable ASCII).
 foreach ($file in $files) {
