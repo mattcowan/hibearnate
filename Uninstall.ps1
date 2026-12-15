@@ -146,7 +146,7 @@ try {
         if ($result -eq 'held') {
             # Restoring now would be undone by the tray's next write, and the
             # record would be gone. Keep both for a later run.
-            $Host.UI.WriteErrorLine('The tray app is still running and could not be stopped. Select Exit in its menu, then run Uninstall.ps1 again. The power settings and baseline.json were not changed.')
+            $Host.UI.WriteErrorLine('The tray app is still running and could not be stopped. Select Exit in its menu, or end its powershell.exe process in Task Manager, then run Uninstall.ps1 again. The power settings and baseline.json were not changed.')
             exit 1
         }
         if ($result -eq 'abandoned' -and -not $powershell) {

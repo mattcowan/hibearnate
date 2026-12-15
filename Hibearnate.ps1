@@ -1729,15 +1729,19 @@ try {
     }
     [Hibearnate.PowerSettings]::KeepSystemAwake($false)
     [Hibearnate.PowerSettings]::KeepDisplayOn($false)  # Windows drops it at exit anyway
-    $Tray.Visible = $false
-    $Tray.Dispose()
-    $mutex.ReleaseMutex()
-    $mutex.Dispose()
-    # Close the events too: in an interactive shell the process lives on, and
-    # an open exit event would make a later -SelfTest in that shell look like
-    # a tray to Uninstall.ps1 ("mutex held, event present"). After the mutex,
-    # not before: an exiting tray that still held the mutex with no event
-    # would look like a self-test.
-    $ExitEvent.Dispose()
-    $ShowEvent.Dispose()
+    try {
+        $Tray.Visible = $false
+        $Tray.Dispose()
+        $mutex.ReleaseMutex()
+        $mutex.Dispose()
+    } finally {
+        # Close the events too: in an interactive shell the process lives on,
+        # and an open exit event would make a later -SelfTest in that shell
+        # look like a tray to Uninstall.ps1 ("mutex held, event present").
+        # After the mutex, not before: an exiting tray that still held the
+        # mutex with no event would look like a self-test. In a finally, so a
+        # throw above cannot leave them open.
+        $ExitEvent.Dispose()
+        $ShowEvent.Dispose()
+    }
 }
