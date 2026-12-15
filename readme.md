@@ -117,12 +117,12 @@ Auto checks every 10 seconds. Auto keeps the laptop awake if one of these is tru
 
 A Claude session is a `claude.exe` process or a `node.exe` process that runs the Claude Code `cli.js`. The VS Code extension uses `claude.exe`. The `claude` command from `npm install -g` uses `node.exe`.
 
-One signal is enough. Auto goes back to Away after 10 minutes with no signal. Auto stays awake for a maximum of 3 hours at a time. After that, it stays in Away until all signals are quiet.
+One signal is enough. Auto goes back to Away after 10 minutes with no signal. Auto stays awake for a maximum of 3 hours at a time. After that, it stays in Away until all signals are quiet. While a signal is busy, the tooltip shows its name after "cap", for example "Auto, Away (cap; agent-dashboard-4787)".
 
 Each signal has a gap:
 
 - A busy report counts until its time limit ends, also if the tool stopped before without `-Done`.
-- A dashboard card can stay in a watched column after its session stops. The dashboard stops its report when the activity window of that column ends. You set the window in the dashboard. The default is 6 hours.
+- A dashboard card can stay in a watched column after its session stops. This also occurs when you interrupt a reply with Esc, because Claude Code sends no "stopped" event for an interrupt. The dashboard stops its report when the activity window of that column ends. You set the window in the dashboard. The default is 6 hours. To stop the report sooner, move the card to a column that is not watched, or send a new prompt in that session and let the reply end. To ignore the report, select Away in the tray menu.
 - A Claude session uses almost no CPU while the model writes a reply. The process checks see only tool runs.
 - A tool command that starts and stops between two checks is not seen.
 
