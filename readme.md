@@ -327,6 +327,10 @@ To test the settings without the tray, run `.\Hibearnate.ps1 -SelfTest`. It appl
 
 This removes the Startup shortcut, the Start menu shortcut and the bear icon, and asks the app to stop. The app puts the Away values back before it stops. If the app does not stop in 20 seconds, the script stops it by force and shows a warning. Then the script puts back the settings that the app recorded before its first start, and removes the record. Use `.\Uninstall.ps1 -KeepSettings` to keep the Away values and the record.
 
+If the script cannot stop the app, for example because the app does not answer and you did not start it with the shortcut, it stops with an error. It does not change the power settings or the record. Select **Exit** in the tray menu, or end the `powershell.exe` process of the app in Task Manager. Then run `Uninstall.ps1` again.
+
+If a self-test runs, `Uninstall.ps1` stops with an error and changes nothing. Wait for the self-test to end, then run `Uninstall.ps1` again. The self-test puts the Away values back when it ends, and these values can replace the settings that the script put back.
+
 `Uninstall.ps1` does not remove your list of restart commands.
 
 To put back only the settings, run `.\Restore-Baseline.ps1`. This script uses `powercfg` directly, so it works if the app does not. If `powercfg` fails, the script names each setting that it did not restore.
