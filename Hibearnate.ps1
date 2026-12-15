@@ -382,6 +382,13 @@ function Read-RestartCommands {
 # for anyone who runs no dashboard. The probe bounds that to 300 ms; a
 # listening loopback port answers in well under 1 ms. No retry and no
 # Start-Sleep. The second request is skipped when the first fails.
+#
+# The requests go through Hibearnate.DashboardHttp, not Invoke-RestMethod.
+# -TimeoutSec only limits the wait for the response headers; a program on the
+# port that sent the headers and then stalled the body held the UI thread
+# (each read may take 5 minutes by default). DashboardHttp limits the whole
+# exchange, follows no redirect, uses no proxy and caps the size of the answer.
+$DashboardMaxBytes = 256KB  # a real answer is a few KB
 function Test-DashboardPort([string]$Base) {
     $client = New-Object System.Net.Sockets.TcpClient
     try {
@@ -412,11 +419,12 @@ function Read-DashboardColumns {
         return $result
     }
     try {
-        $cols = Invoke-RestMethod -Uri "$base/api/columns" -TimeoutSec 1 -UseBasicParsing
-        $settings = Invoke-RestMethod -Uri "$base/api/settings" -TimeoutSec 1 -UseBasicParsing
+        $cols = [Hibearnate.DashboardHttp]::Get("$base/api/columns", 1000, $DashboardMaxBytes) | ConvertFrom-Json -ErrorAction Stop
+        $settings = [Hibearnate.DashboardHttp]::Get("$base/api/settings", 1000, $DashboardMaxBytes) | ConvertFrom-Json -ErrorAction Stop
     } catch {
         $result.Reason = 'Failed'
-        $result.Error = $_.Exception.Message
+        # The base exception: the outer one only says that the method call failed.
+        $result.Error = $_.Exception.GetBaseException().Message
         return $result
     }
     # Something on the port answered with JSON, but not with a column list.
@@ -431,7 +439,16 @@ function Read-DashboardColumns {
         $result.Error = 'this dashboard version has no column setting'
         return $result
     }
-    $result.Columns = @(@($cols.columns) | Where-Object { $_ -and $_.kind -ne 'done' -and $_.key } | ForEach-Object {
+    # A key goes back to the dashboard in the save and into the log, so it
+    # must be short text with no control characters or line separators (the
+    # dashboard's own keys are at most about 45 characters of a-z, 0-9 and
+    # '_'). \p{Cc} covers C0, DEL and C1 (NEL is U+0085); \p{Zl} and \p{Zp}
+    # are U+2028 and U+2029, where some editors also break lines. Categories,
+    # not \u escapes, so this file stays ASCII (5.1 reads it as ANSI).
+    $result.Columns = @(@($cols.columns) | Where-Object {
+        $_ -and $_.kind -ne 'done' -and $_.key -is [string] -and $_.key -and
+            $_.key.Length -le 64 -and $_.key -notmatch '[\p{Cc}\p{Zl}\p{Zp}]'
+    } | ForEach-Object {
         [pscustomobject]@{ Key = [string]$_.key; Label = [string]$_.label }
     })
     $result.Watched = @(@($settings.hibearnate.columns) | ForEach-Object { [string]$_ })
@@ -449,12 +466,15 @@ function Save-DashboardColumns([string[]]$Keys) {
     $body = @{ hibearnate = @{ columns = [string[]]@($Keys) } } | ConvertTo-Json -Depth 4 -Compress
     # No Origin header and a loopback Host, so the dashboard's write gate
     # lets this through, as it does for its own CLI.
-    $saved = Invoke-RestMethod -Uri "$base/api/settings" -Method Post -Body $body `
-        -ContentType 'application/json' -TimeoutSec 2 -UseBasicParsing
+    $saved = [Hibearnate.DashboardHttp]::Post("$base/api/settings", $body, 2000, $DashboardMaxBytes) |
+        ConvertFrom-Json -ErrorAction Stop
     if (-not $saved.hibearnate -or $null -eq $saved.hibearnate.columns) {
         throw 'the dashboard did not return the column setting'
     }
-    return ,@(@($saved.hibearnate.columns) | ForEach-Object { [string]$_ })
+    # The dashboard only drops keys, it never adds one. Keep only the keys
+    # that were sent, so text from a program that is not the dashboard never
+    # reaches the ticks or the log.
+    return ,@(@($saved.hibearnate.columns) | ForEach-Object { [string]$_ } | Where-Object { $Keys -ccontains $_ })  # -ccontains: a key with other case was not sent
 }
 
 # Reads the busy leases in $LeaseDir. Returns @{ Active; Problems }, where
@@ -1480,7 +1500,9 @@ $MenuDashboard = New-Object System.Windows.Forms.ToolStripMenuItem 'Dashboard co
 # command line or a format string. '&' is the mnemonic prefix in a menu
 # item's Text, so it is doubled. A long label is cut so the menu stays narrow.
 function Format-MenuLabel([string]$Label) {
-    $text = $Label.Trim()
+    # A line break would make a menu item of two lines. Same character set
+    # as the key check in Read-DashboardColumns.
+    $text = ($Label -replace '[\p{Cc}\p{Zl}\p{Zp}]+', ' ').Trim()
     if (-not $text) { $text = '(no name)' }
     if ($text.Length -gt 60) { $text = $text.Substring(0, 59) + [char]0x2026 }
     return $text.Replace('&', '&&')
@@ -1541,7 +1563,7 @@ function Switch-DashboardColumn($Item) {
     try {
         $saved = Save-DashboardColumns $keys
     } catch {
-        Write-Log "WARNING: dashboard columns not saved: $($_.Exception.Message)"
+        Write-Log "WARNING: dashboard columns not saved: $($_.Exception.GetBaseException().Message)"
         Show-Note 'Could not save the dashboard columns. See the log.'
         return
     }
