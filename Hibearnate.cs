@@ -5,8 +5,12 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
+using System.Net;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace Hibearnate
@@ -501,6 +505,125 @@ namespace Hibearnate
                 displayNotify = IntPtr.Zero;
             }
             DestroyHandle();
+        }
+    }
+
+    // One HTTP request to the dashboard, with a limit on the whole exchange.
+    //
+    // The tray calls this on its UI thread when the menu opens, so the limit
+    // must hold whatever answers on the port. Invoke-RestMethod -TimeoutSec
+    // did not give that: it sets HttpWebRequest.Timeout, which only covers
+    // the wait for the response headers. The body is read under
+    // ReadWriteTimeout (5 minutes by default, and per read, so a server that
+    // sends one byte now and then is never cut off). A program on the port
+    // that sent the headers and then stalled held the UI thread, and with it
+    // the poll, the exit event and WM_ENDSESSION.
+    //
+    // The request runs on a thread pool thread and the caller waits for it
+    // for totalMs at most, then aborts it. The wait is on the task, not on
+    // the socket, so no socket option can extend it. No PowerShell runs on
+    // the pool thread, only this code.
+    //
+    // Also on purpose: no proxy (the address is loopback, and the system
+    // proxy settings must not matter), no redirect (the dashboard sends none,
+    // so a redirect means something else is on the port), only status 200,
+    // and a size limit on the answer.
+    public static class DashboardHttp
+    {
+        public static string Get(string url, int totalMs, int maxBytes)
+        {
+            return Run(url, null, totalMs, maxBytes);
+        }
+
+        // Sends body as JSON (UTF-8).
+        public static string Post(string url, string body, int totalMs, int maxBytes)
+        {
+            return Run(url, body ?? "", totalMs, maxBytes);
+        }
+
+        private static string Run(string url, string body, int totalMs, int maxBytes)
+        {
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
+            request.Method = body == null ? "GET" : "POST";
+            request.Proxy = null;
+            request.AllowAutoRedirect = false;
+            request.KeepAlive = false;
+            request.Accept = "application/json";
+            // Second line of defense: if the abort below ever fails to end a
+            // blocked call, the pool thread is still released after this long.
+            // One second more than the caller's wait, so the wait always ends
+            // first and the error is always "no complete answer within ...".
+            // Set equal, the two raced, and the log said either that or "The
+            // operation has timed out." (seen on .NET Framework 4.8).
+            request.Timeout = totalMs + 1000;
+            request.ReadWriteTimeout = totalMs + 1000;
+            // Without this, a POST waits up to 350 ms for "100 Continue"
+            // from a server that does not send it.
+            request.ServicePoint.Expect100Continue = false;
+
+            // Typed delegates, so the old compiler has one overload to pick.
+            Func<string> send = delegate { return Send(request, body, maxBytes); };
+            Task<string> task = Task.Run<string>(send);
+            bool finished;
+            try
+            {
+                finished = task.Wait(totalMs);
+            }
+            catch (AggregateException e)
+            {
+                throw new WebException(e.GetBaseException().Message, e.GetBaseException());
+            }
+            if (!finished)
+            {
+                request.Abort();
+                // The abort makes the task fail later. Read that exception, so
+                // it never counts as unobserved.
+                Action<Task<string>> observe = delegate(Task<string> t) { GC.KeepAlive(t.Exception); };
+                task.ContinueWith(observe, TaskContinuationOptions.OnlyOnFaulted);
+                throw new TimeoutException("no complete answer within " + totalMs + " ms");
+            }
+            return task.Result;
+        }
+
+        private static string Send(HttpWebRequest request, string body, int maxBytes)
+        {
+            if (body != null)
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(body);
+                request.ContentType = "application/json";
+                request.ContentLength = bytes.Length;
+                using (Stream stream = request.GetRequestStream())
+                {
+                    stream.Write(bytes, 0, bytes.Length);
+                }
+            }
+            // GetResponse throws for 4xx and 5xx. With no automatic redirect,
+            // a 3xx arrives here as a normal response.
+            using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+            {
+                if (response.StatusCode != HttpStatusCode.OK)
+                {
+                    throw new WebException("the answer was HTTP status " + (int)response.StatusCode + ", not 200");
+                }
+                using (Stream stream = response.GetResponseStream())
+                using (MemoryStream buffer = new MemoryStream())
+                {
+                    byte[] chunk = new byte[8192];
+                    int read;
+                    while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+                    {
+                        if (buffer.Length + read > maxBytes)
+                        {
+                            // Do not read the rest: closing an unread response
+                            // can drain it first.
+                            request.Abort();
+                            throw new InvalidDataException("the answer is larger than " + maxBytes + " bytes");
+                        }
+                        buffer.Write(chunk, 0, read);
+                    }
+                    return Encoding.UTF8.GetString(buffer.ToArray());
+                }
+            }
         }
     }
 
