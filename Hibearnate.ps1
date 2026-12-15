@@ -1733,4 +1733,11 @@ try {
     $Tray.Dispose()
     $mutex.ReleaseMutex()
     $mutex.Dispose()
+    # Close the events too: in an interactive shell the process lives on, and
+    # an open exit event would make a later -SelfTest in that shell look like
+    # a tray to Uninstall.ps1 ("mutex held, event present"). After the mutex,
+    # not before: an exiting tray that still held the mutex with no event
+    # would look like a self-test.
+    $ExitEvent.Dispose()
+    $ShowEvent.Dispose()
 }
