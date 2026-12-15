@@ -474,7 +474,7 @@ function Save-DashboardColumns([string[]]$Keys) {
     # The dashboard only drops keys, it never adds one. Keep only the keys
     # that were sent, so text from a program that is not the dashboard never
     # reaches the ticks or the log.
-    return ,@(@($saved.hibearnate.columns) | ForEach-Object { [string]$_ } | Where-Object { $Keys -contains $_ })
+    return ,@(@($saved.hibearnate.columns) | ForEach-Object { [string]$_ } | Where-Object { $Keys -ccontains $_ })  # -ccontains: a key with other case was not sent
 }
 
 # Reads the busy leases in $LeaseDir. Returns @{ Active; Problems }, where

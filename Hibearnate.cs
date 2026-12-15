@@ -621,7 +621,10 @@ namespace Hibearnate
                         }
                         buffer.Write(chunk, 0, read);
                     }
-                    return Encoding.UTF8.GetString(buffer.ToArray());
+                    // GetString keeps a UTF-8 BOM as U+FEFF, and ConvertFrom-Json
+                    // fails on it ("Invalid JSON primitive"). Invoke-RestMethod
+                    // dropped it, so drop it here too.
+                    return Encoding.UTF8.GetString(buffer.ToArray()).TrimStart((char)0xFEFF);
                 }
             }
         }
