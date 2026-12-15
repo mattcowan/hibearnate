@@ -667,6 +667,7 @@ $State = @{
     AutoLastBusy    = $null       # last poll with a busy signal
     AutoCapped      = $false      # cap reached; stays Away until signals go quiet
     AutoReason      = ''
+    AutoBusyNow     = ''          # signals busy at the last Auto poll ('' = none); the tooltip names them while capped
     LeaseNames      = ''          # active lease names at the last Auto poll, to log changes
     LeaseProblems   = ''          # lease file problems at the last Auto poll, to log changes
     DashboardError  = ''          # why the last column read failed, to log changes
@@ -720,6 +721,10 @@ function Update-Tray {
         }
         'Auto' {
             if ($State.Effective -eq 'KeepWorking') { "Hibearnate: Auto, awake ($($State.AutoReason))" }
+            # Capped and still busy: name what is busy, lease first, so the cut
+            # at 63 characters keeps the name. Quiet: the cap clears after
+            # AutoQuietMinutes, and there is nothing to name.
+            elseif ($State.AutoCapped -and $State.AutoBusyNow) { "Hibearnate: Auto, Away (cap; $($State.AutoBusyNow))" }
             elseif ($State.AutoCapped) { 'Hibearnate: Auto, Away (time cap reached)' }
             elseif ($null -ne (Get-LowBattery)) { 'Hibearnate: Auto, Away (battery low)' }
             else { 'Hibearnate: Auto, Away (all quiet)' }
@@ -918,6 +923,10 @@ function Update-AutoMode {
         $State.AutoLastBusy = $now
         $State.AutoReason = $reasons -join ', '
     }
+    # AutoReason keeps the last busy signal; this is only what is busy now.
+    # While capped, it tells the user what holds the cap (for example a stale
+    # dashboard card after an interrupted reply), so they know what to end.
+    $State.AutoBusyNow = if ($busy) { $reasons -join ', ' } else { '' }
 
     if ($TraceAuto) {
         Write-Log ('Auto poll: leases={0} sessions={1} busy={2} spawns={3} maxCpuMs={4:N0} [{5}]' -f $names.Count, $sample.Sessions, $sample.BusySessions, $sample.Spawns, $sample.MaxCpuMs, $sample.Detail)
