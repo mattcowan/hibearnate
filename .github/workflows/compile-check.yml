@@ -1,0 +1,35 @@
+# Checks that the app still loads in its real host, Windows PowerShell 5.1
+# with the .NET Framework C# compiler: ASCII-only scripts, every script
+# parses, and Hibearnate.cs compiles with Add-Type. The checks are in
+# .github/scripts/compile-check.ps1, which also runs locally.
+#
+# windows-latest, not Linux with Mono: only Windows has the compiler that
+# Add-Type uses, and `shell: powershell` is Windows PowerShell 5.1 there
+# (`pwsh` would be PowerShell 7, the wrong host). Nothing here runs the app,
+# -SelfTest or Install.ps1: they write power settings.
+#
+# actions/checkout is pinned to a commit SHA, as in claude-review.yml.
+name: Compile check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check scripts and compile the C# helper (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\.github\scripts\compile-check.ps1
