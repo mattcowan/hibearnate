@@ -34,9 +34,9 @@
 
 .PARAMETER SelfTest
     Run the checks that need no tray (settings round trip, Claude activity
-    sample, busy leases, the dashboard's watched columns, restart-command list
-    with its problems), print the results and exit. Leaves the machine in the
-    Away profile.
+    sample, busy leases, the dashboard's watched columns, the display loop
+    counter, restart-command list with its problems), print the results and
+    exit. Leaves the machine in the Away profile.
 
 .PARAMETER TraceAuto
     Log the Auto inputs on every poll, to tune the CPU threshold.
@@ -64,6 +64,11 @@ $Config = @{
     PollSeconds             = 10       # short, so spawn detection sees brief tool commands
     AutoMaxMinutes          = 180      # cap on one continuous Auto keep-awake stretch
     AutoQuietMinutes        = 10       # Auto waits this long with no busy signal before Away
+    DisplayLoopCount        = 8        # display offs in DisplayLoopWindowMinutes that mean an on/off loop;
+                                       # normal use measured at up to 4, a loop at 13-17
+    DisplayLoopWindowMinutes = 10
+    DisplayLoopQuietMinutes = 30       # below the count this long ends a loop; the next one warns again
+    DisplayLoopLogMinutes   = 60       # the warning line repeats at most this often while a loop goes on
     ClaudeBusyCpuMs         = 2000     # CPU per poll (10 s) that marks a session tree busy;
                                        # idle trees measured at up to about 1000
     # Optional: the base URL of an agent-status-dashboard (github.com/mattcowan/agent-status-dashboard),
@@ -559,6 +564,113 @@ function Read-Leases {
     return $result
 }
 
+# ---------------------------------------------------------------- display loop
+
+# Counts "Display off" changes in a sliding window, to spot a screen that turns
+# off and comes back by itself again and again (a monitor, dock or cable that
+# drops its connection). The functions take the state as a parameter, so the
+# self-test can feed made-up times to a fresh one.
+function New-DisplayLoopState {
+    @{
+        Offs        = New-Object 'System.Collections.Generic.Queue[datetime]'
+        Active      = $false               # warned, and not quiet for DisplayLoopQuietMinutes yet
+        HotUntil    = [datetime]::MinValue # when the count falls below the limit, if no off follows
+        LastLog     = [datetime]::MinValue # last warning line, for the hourly repeat
+        NotePending = $false               # warned while the screen was off; show the note at the next "on"
+        NoteCount   = 0                    # offs in the window at the warning
+        NoteAt      = [datetime]::MinValue # local time of the warning, for the note text
+    }
+}
+
+# Drops offs that left the window. Returns $true when a warned loop has been
+# below the limit for DisplayLoopQuietMinutes, which ends it: the next loop
+# warns again. The tray passes UTC times: local time repeats an hour when
+# daylight saving time ends, which would keep old offs in the window. A clock
+# set back (a time sync) still keeps offs until the clock passes them; that
+# lasts at most as long as the jump.
+function Update-DisplayLoop($Loop, [datetime]$Now) {
+    $cut = $Now.AddMinutes(-$Config.DisplayLoopWindowMinutes)
+    while ($Loop.Offs.Count -gt 0 -and $Loop.Offs.Peek() -le $cut) { [void]$Loop.Offs.Dequeue() }
+    if ($Loop.Active -and $Now -ge $Loop.HotUntil.AddMinutes($Config.DisplayLoopQuietMinutes)) {
+        $Loop.Active = $false
+        return $true
+    }
+    return $false
+}
+
+# The note for a warning at $At (local time), shown at $Now. A note held while
+# the screen stayed off (over a sleep, for example) can be shown much later,
+# so it gives the date when the warning was not today.
+function Format-DisplayLoopNote([int]$Count, [datetime]$At, [datetime]$Now) {
+    $when = if ($At.Date -eq $Now.Date) { $At.ToString('HH:mm') } else { $At.ToString('yyyy-MM-dd HH:mm') }
+    return 'The screen turned off and on {0} times in {1} minutes, at {2}. A monitor, dock or cable can cause this. The laptop cannot rest while it continues.' -f $Count, $Config.DisplayLoopWindowMinutes, $when
+}
+
+# Records one off. Returns 'warn' for the first warning of a loop, 'repeat'
+# when the loop has gone on for DisplayLoopLogMinutes since the last warning
+# line, and '' otherwise.
+function Add-DisplayOff($Loop, [datetime]$At) {
+    $null = Update-DisplayLoop $Loop $At
+    $Loop.Offs.Enqueue($At)
+    $count = $Loop.Offs.Count
+    if ($count -lt $Config.DisplayLoopCount) { return '' }
+    # The count stays at or above the limit until the oldest of the newest
+    # DisplayLoopCount offs leaves the window.
+    $offs = $Loop.Offs.ToArray()
+    $Loop.HotUntil = $offs[$count - $Config.DisplayLoopCount].AddMinutes($Config.DisplayLoopWindowMinutes)
+    if (-not $Loop.Active) {
+        $Loop.Active = $true
+        $Loop.LastLog = $At
+        return 'warn'
+    }
+    if (($At - $Loop.LastLog).TotalMinutes -ge $Config.DisplayLoopLogMinutes) {
+        $Loop.LastLog = $At
+        return 'repeat'
+    }
+    return ''
+}
+
+# For the self-test: offs every 40 s (the loop seen in the field) must warn
+# once at the limit, repeat the log line once an hour, end after the quiet
+# time, and warn again for a new loop. Offs at the normal rate never warn.
+# Returns the problems found; none means it works.
+function Test-DisplayLoopCounter {
+    $problems = @()
+    $loop = New-DisplayLoopState
+    $t = Get-Date '2026-01-01 12:00:00'
+    $results = @()
+    for ($i = 1; $i -le 120; $i++) {  # 80 minutes of a 40 s loop
+        $results += Add-DisplayOff $loop $t
+        $t = $t.AddSeconds(40)
+    }
+    $firstWarn = [array]::IndexOf($results, 'warn') + 1
+    if ($firstWarn -ne $Config.DisplayLoopCount) { $problems += "first warning at off $firstWarn, expected $($Config.DisplayLoopCount)" }
+    $warns = @($results | Where-Object { $_ -eq 'warn' }).Count
+    $repeats = @($results | Where-Object { $_ -eq 'repeat' }).Count
+    if ($warns -ne 1) { $problems += "$warns warnings in one loop, expected 1" }
+    if ($repeats -ne 1) { $problems += "$repeats repeated log lines in 80 minutes, expected 1" }
+    if (Update-DisplayLoop $loop $t.AddMinutes($Config.DisplayLoopQuietMinutes)) {
+        $problems += 'the loop ended before it was quiet for the quiet time'
+    }
+    if (-not (Update-DisplayLoop $loop $t.AddMinutes($Config.DisplayLoopWindowMinutes + $Config.DisplayLoopQuietMinutes))) {
+        $problems += 'the loop did not end after the quiet time'
+    }
+    $t = $t.AddHours(2)
+    $again = @()
+    for ($i = 1; $i -le $Config.DisplayLoopCount; $i++) { $again += Add-DisplayOff $loop $t; $t = $t.AddSeconds(40) }
+    if ($again[-1] -ne 'warn') { $problems += 'a new loop after the quiet time did not warn' }
+    $normal = New-DisplayLoopState
+    $t = Get-Date '2026-01-01 12:00:00'
+    for ($i = 1; $i -le 50; $i++) {  # 4 offs in every 10 minutes, the busiest normal rate seen
+        if (Add-DisplayOff $normal $t) { $problems += 'offs at the normal rate gave a warning'; break }
+        $t = $t.AddSeconds(150)
+    }
+    $at = Get-Date '2026-01-01 12:38:00'
+    if ((Format-DisplayLoopNote 8 $at $at.AddMinutes(5)) -notlike '* at 12:38. *') { $problems += 'a note shown the same day does not give the time only' }
+    if ((Format-DisplayLoopNote 8 $at $at.AddDays(1)) -notlike '* at 2026-01-01 12:38. *') { $problems += 'a note shown the next day does not give the date' }
+    return $problems
+}
+
 # ---------------------------------------------------------------- single instance
 
 # Taken before the self-test too: the self-test rewrites the power settings,
@@ -628,6 +740,9 @@ if ($SelfTest) {
             "Dashboard watched columns: unknown ($($dash.Error))"
         }
         "Idle for: $(Format-Span ([Hibearnate.UserIdle]::Get()))"
+        $loopProblems = @(Test-DisplayLoopCounter)
+        if ($loopProblems) { "Display loop counter FAILED: $($loopProblems -join '; ')" }
+        else { "Display loop counter: warns at $($Config.DisplayLoopCount) offs in $($Config.DisplayLoopWindowMinutes) minutes, once per loop" }
         $restart = Read-RestartCommands
         "Restart commands: $(@($restart.Commands).Count) in $CommandsPath"
         foreach ($c in $restart.Commands) {
@@ -684,6 +799,7 @@ $State.LastDisplayOn = $null
 $State.NoBaseline = $false   # true while the originals could not be recorded (no setting is changed)
 $State.LastPoll = $null      # time of the last wake check (poll or lid event), to spot a wake
 $State.LastResume = $null    # time of the last wake, caps the idle time
+$DisplayLoop = New-DisplayLoopState  # display offs in the last DisplayLoopWindowMinutes, for the loop warning
 
 # ---------------------------------------------------------------- tray icon
 
@@ -1156,6 +1272,9 @@ function Invoke-Poll {
     Test-Battery
     Test-ScreenOn   # before the hibernate check, which waits while the screen is kept on
     Test-PendingHibernate
+    # Here, not only at the next off: a loop that stopped would otherwise
+    # never end, and its end would not be in the log.
+    if (Update-DisplayLoop $DisplayLoop ([datetime]::UtcNow)) { Write-Log 'Display loop ended' }
     Update-Tray
     # Not while the menu is open: the rebuild disposes the submenu items under
     # the pointer. The menu's Opening event and the next poll pick it up.
@@ -1696,6 +1815,30 @@ $Window.add_DisplayChanged({
     $label = switch ($Window.DisplayState) { 0 { 'off' } 1 { 'on' } 2 { 'dimmed' } default { "state $($Window.DisplayState)" } }
     if ($Window.DisplayState -eq 1) { $State.LastDisplayOn = Get-Date }
     Write-Log "Display $label"
+    try {
+        if ($Window.DisplayState -eq 0) {
+            # UTC for the counter: see Update-DisplayLoop.
+            $now = [datetime]::UtcNow
+            # Usually the poll ends a loop. After a gap with no poll (a sleep),
+            # this off can be the first thing to see that the loop is over.
+            if (Update-DisplayLoop $DisplayLoop $now) { Write-Log 'Display loop ended' }
+            $loop = Add-DisplayOff $DisplayLoop $now
+            if ($loop) {
+                Write-Log ('WARNING: display loop, {0} offs in {1} minutes' -f $DisplayLoop.Offs.Count, $Config.DisplayLoopWindowMinutes)
+            }
+            if ($loop -eq 'warn') {
+                $DisplayLoop.NotePending = $true
+                $DisplayLoop.NoteCount = $DisplayLoop.Offs.Count
+                $DisplayLoop.NoteAt = $now.ToLocalTime()
+            }
+        } elseif ($Window.DisplayState -eq 1 -and $DisplayLoop.NotePending) {
+            # Held from the off that set off the warning: a note shown while
+            # the screen is off can go unseen, and must not wake the screen.
+            # The text is made now, so a note held over a night says the date.
+            $DisplayLoop.NotePending = $false
+            Show-Note (Format-DisplayLoopNote $DisplayLoop.NoteCount $DisplayLoop.NoteAt (Get-Date))
+        }
+    } catch { Write-Log "ERROR: $_" }
 })
 $Window.add_SessionEnding({
     # Without this, a restart in Keep Working boots to a lock screen with the
