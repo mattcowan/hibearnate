@@ -80,6 +80,8 @@ $Config = @{
     ThermalReadMs           = 500      # limit on one read of the System log (a normal read takes under 100 ms)
     ThermalHistoryDays      = 90       # thermal hibernates are counted over this many days
     ThermalRetrySeconds     = 60       # after a failed read, try again this much later
+    ThermalRetries          = 5        # retries after a failed read, before waiting for the next wake
+    ThermalReadMax          = 1000     # events per read, newest first (90 days on the first laptop: 89)
     LogDir                  = Join-Path $env:LOCALAPPDATA 'Hibearnate'
 }
 $LogPath = Join-Path $Config.LogDir 'power-profiles.log'
@@ -167,21 +169,30 @@ function ConvertTo-UtcTime([string]$Text) {
 
 # Event data is text from the System log: keep it to one short line.
 function Format-EventText([string]$Text) {
-    # \p{C} has no line separators: U+2028 and U+2029 are \p{Zl} and \p{Zp}.
-    $clean = ($Text -replace '[\p{C}\p{Zl}\p{Zp}]+', ' ').Trim()
+    $clean = Format-OneLine $Text
     if ($clean.Length -gt 80) { $clean = $clean.Substring(0, 80) }
     return $clean
 }
 
-# Turns Kernel-Power event XML (88, 40 and 41, from KernelPowerLog.Read or a
-# wevtutil export) into one object per thermal hibernate (88):
+# Keeps an error message on one log line: ConvertFrom-Json, for one, quotes
+# the bad text with its line breaks.
+function Format-OneLine([string]$Text) {
+    # \p{C} has no line separators: U+2028 and U+2029 are \p{Zl} and \p{Zp}.
+    return ($Text -replace '[\p{C}\p{Zl}\p{Zp}]+', ' ').Trim()
+}
+
+# Turns Kernel-Power event XML (88 thermal hibernate, 40 driver stopped the
+# transition, 41 unexpected shutdown, 107 resumed; from KernelPowerLog.Read or
+# a wevtutil export) into one object per thermal hibernate (88):
 #   Time       the event's SystemTime, as written; also the key in the record
 #   Zone, Hot  ThermalZoneDeviceInstance and _HOT (raw: the unit is not documented)
 #   Driver     the driver of a Kernel-Power 40 within 1 minute after it, if any.
 #              Some drivers log 40 on most sleeps, so only that window links it.
 #   PowerLost  a Kernel-Power 41 with SleepInProgress set came after it, within
-#              24 hours and before the next 88: the power went off during the
-#              transition (the next start logs 41 for an unexpected shutdown).
+#              24 hours and before the next 88 or 107: the power went off during
+#              the transition (the next start logs 41 for an unexpected
+#              shutdown). A 107 means the hibernate ended in a resume, so a
+#              later 41 belongs to another sleep.
 function ConvertTo-ThermalHibernates([string[]]$EventXml) {
     $events = @(foreach ($s in $EventXml) {
         $x = [xml]$s
@@ -200,7 +211,7 @@ function ConvertTo-ThermalHibernates([string[]]$EventXml) {
         $driver = $events | Where-Object {
             $_.Id -eq 40 -and $_.TimeUtc -ge $h.TimeUtc -and ($_.TimeUtc - $h.TimeUtc).TotalMinutes -le 1
         } | Select-Object -First 1
-        $next = $heat | Where-Object { $_.TimeUtc -gt $h.TimeUtc } | Select-Object -First 1
+        $next = $events | Where-Object { ($_.Id -eq 88 -or $_.Id -eq 107) -and $_.TimeUtc -gt $h.TimeUtc } | Select-Object -First 1
         $lost = $events | Where-Object {
             $_.Id -eq 41 -and $_.TimeUtc -gt $h.TimeUtc -and ($_.TimeUtc - $h.TimeUtc).TotalHours -le 24 -and
             (-not $next -or $_.TimeUtc -lt $next.TimeUtc) -and $_.Data['SleepInProgress'] -and $_.Data['SleepInProgress'] -ne '0'
@@ -228,7 +239,7 @@ function Read-ThermalRecord {
         $result.LastCheck = $lastCheck
         $result.Events = $events
     } catch {
-        $result.Problem = "$ThermalPath is damaged ($($_.Exception.Message))"
+        $result.Problem = "$ThermalPath is damaged ($(Format-OneLine $_.Exception.Message))"
     }
     return $result
 }
@@ -287,6 +298,18 @@ function Format-ThermalNote($New, [int]$Count) {
     return $text
 }
 
+# The XML of the Kernel-Power events ConvertTo-ThermalHibernates uses, since
+# $SinceUtc, oldest first. Throws when the read fails or takes longer than
+# ThermalReadMs. When the read stops at ThermalReadMax events it keeps the
+# newest, so the oldest thermal hibernates of the period can be missing: say so.
+function Read-ThermalEvents([datetime]$SinceUtc) {
+    $xml = [Hibearnate.KernelPowerLog]::Read([int[]](88, 40, 41, 107), $SinceUtc, $Config.ThermalReadMs, $Config.ThermalReadMax)
+    if ($xml.Length -ge $Config.ThermalReadMax) {
+        Write-Log ("WARNING: the System log held {0} or more Kernel-Power events since {1:yyyy-MM-dd HH:mm}; only the newest {0} were read" -f $Config.ThermalReadMax, $SinceUtc.ToLocalTime())
+    }
+    return $xml
+}
+
 # Reads the System log for thermal hibernates since the last check, logs each
 # new one, and shows one note for them. Runs at start and after each wake, on
 # the UI thread; KernelPowerLog.Read limits the wait to ThermalReadMs. The
@@ -300,14 +323,18 @@ function Invoke-ThermalCheck([string]$Why) {
     # 10 minutes of overlap: an event can reach the log a moment after its
     # time. The record removes the repeats.
     $since = if ($first) { $now.AddDays(-$Config.ThermalHistoryDays) } else { $record.LastCheck.AddMinutes(-10) }
+    # A start or a wake begins a new run of failures: its own warning and its
+    # own retries, so a read that stays broken is reported once per wake.
+    if ($Why -ne 'retry') { $Thermal.Failures = 0 }
     try {
-        $found = @(ConvertTo-ThermalHibernates ([Hibearnate.KernelPowerLog]::Read([int[]](88, 40, 41), $since, $Config.ThermalReadMs, 1000)))
+        $found = @(ConvertTo-ThermalHibernates (Read-ThermalEvents $since))
     } catch {
         # One warning per run of failures. Retry a few times (the event log
         # can be slow right after a boot), then wait for the next wake.
         $Thermal.Failures++
-        if ($Thermal.Failures -eq 1) { Write-Log "WARNING: could not read thermal hibernates from the System log ($Why): $($_.Exception.Message)" }
-        $Thermal.RetryAt = if ($Thermal.Failures -lt 5) { (Get-Date).AddSeconds($Config.ThermalRetrySeconds) } else { $null }
+        if ($Thermal.Failures -eq 1) { Write-Log "WARNING: could not read thermal hibernates from the System log ($Why): $(Format-OneLine $_.Exception.Message)" }
+        # Failures 1 to ThermalRetries each get a retry: 1 read + ThermalRetries retries.
+        $Thermal.RetryAt = if ($Thermal.Failures -le $Config.ThermalRetries) { (Get-Date).AddSeconds($Config.ThermalRetrySeconds) } else { $null }
         return
     }
     $Thermal.Failures = 0
@@ -332,7 +359,8 @@ function Invoke-ThermalCheck([string]$Why) {
 }
 
 # For the self-test: the thermal hibernates of the last ThermalHistoryDays,
-# from the System log and the record together. Writes nothing.
+# from the System log and the record together. Does not write the record
+# (Read-ThermalEvents can add one log line).
 function Get-ThermalHistory {
     $result = @{ Events = @(); Ms = 0; Problem = '' }
     $cut = [datetime]::UtcNow.AddDays(-$Config.ThermalHistoryDays)
@@ -341,9 +369,9 @@ function Get-ThermalHistory {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $fromLog = @()
     try {
-        $fromLog = @(ConvertTo-ThermalHibernates ([Hibearnate.KernelPowerLog]::Read([int[]](88, 40, 41), $cut, $Config.ThermalReadMs, 1000)))
+        $fromLog = @(ConvertTo-ThermalHibernates (Read-ThermalEvents $cut))
     } catch {
-        $result.Problem = "could not read the System log: $($_.Exception.Message)"
+        $result.Problem = "could not read the System log: $(Format-OneLine $_.Exception.Message)"
     }
     $result.Ms = $sw.ElapsedMilliseconds
     $byTime = @{}
