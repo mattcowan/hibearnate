@@ -228,7 +228,7 @@ The app counts each time the screen turns off. If the screen turns off 8 times o
 WARNING: display loop, 8 offs in 10 minutes
 ```
 
-The app also shows a notification. It shows the notification when the screen comes on again, so that the notification does not show while the screen is off. While the loop continues, the app writes the log line again one time each hour, with the count. It does not show a second notification. When the screen turns off fewer than 8 times in 10 minutes for 30 minutes, the app writes "Display loop ended" to the log. If a new loop starts after this, the app shows a new notification.
+The app also shows a notification. It shows the notification when the screen comes on again, so that the notification does not show while the screen is off. If the screen comes on again on a different day, the notification also gives the date. While the loop continues, the app writes the log line again one time each hour, with the count. It does not show a second notification. When the screen turns off fewer than 8 times in 10 minutes for 30 minutes, the app writes "Display loop ended" to the log. If a new loop starts after this, the app shows a new notification.
 
 On the laptop where this app started, normal use turned the screen off at most 4 times in 10 minutes, and a loop turned it off 13 to 17 times. To change the limits, change the `DisplayLoop` values in the `$Config` block. The self-test does a check of the counter with made-up times.
 
