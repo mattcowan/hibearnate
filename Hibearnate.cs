@@ -688,6 +688,10 @@ namespace Hibearnate
                 {
                     reader = holder[0];
                 }
+                // A timeout while the pool thread is still in the
+                // EventLogReader constructor leaves no reader to cancel. That
+                // thread then reads to the end by itself; maxEvents bounds the
+                // work, and the caller does not wait for it.
                 if (reader != null)
                 {
                     try
