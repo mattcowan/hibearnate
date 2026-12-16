@@ -283,6 +283,29 @@ If the file has an error, the app shows a notification and writes the error to t
 - If a `WaitSeconds` is not correct, the app uses 2.
 - If the app cannot find the program in `Start`, the command stays in the menu. Only the log tells you, because you can install the program later.
 
+### Thermal hibernate report
+
+When a laptop gets too hot, the platform can tell Windows to hibernate. Windows writes Kernel-Power event 88 to the System log. If a driver stops the hibernate, the power can go off before the hibernate is complete. Then the laptop looks as if it turned off for no reason.
+
+When the app starts, and each time the laptop wakes, the app reads the System log for these events since its last check. This does not need administrator rights. For each new event, the app writes one line to the log:
+
+```
+WARNING: thermal hibernate at 2026-12-14 17:36:43, zone Intel(R) Innovation Platform Framework: TMEM, _HOT=361, driver vpcivsp stopped the transition, the power went off before it finished
+```
+
+- **zone** is the temperature sensor that started the hibernate.
+- **_HOT** is the limit of that sensor, as Windows writes it. The unit is not documented. The value 361 is possibly in kelvin (88 degrees Celsius).
+- **driver** is a driver that stopped the transition in the minute after the event (Kernel-Power 40). Some drivers stop most sleep transitions, so the app does not use a Kernel-Power 40 that comes later.
+- **the power went off before it finished** shows when the next start wrote Kernel-Power 41 (unexpected shutdown) during a hibernate.
+
+The app also shows one notification for each check, for example: "The laptop hibernated because of heat (memory sensor) at 17:32. A driver (vpcivsp) blocked it. 4 times in 90 days. See the log."
+
+The System log keeps only some weeks of events on some laptops. So the app keeps its own record of the events of the last 90 days and the time of its last check, in `%LOCALAPPDATA%\Hibearnate\thermal-events.json`. The app does not report an event two times, also after a restart. On its first start, the app records the events that are in the System log and writes them to the log, but it does not show a notification for them. If the record is damaged, the app writes a warning to the log and starts a new record in the same way.
+
+The read stops after 500 ms. If the read fails, the app writes one warning to the log and tries again each minute, a maximum of 5 times. Then it tries again at the next wake.
+
+The self-test shows the thermal hibernates of the last 90 days.
+
 ## How it works
 
 The app changes four settings on the active power plan. It changes the AC value and the DC value together.
@@ -342,7 +365,7 @@ The app records the original values to `%LOCALAPPDATA%\Hibearnate\baseline.json`
 | File | Purpose |
 | --- | --- |
 | `Hibearnate.ps1` | The tray app. |
-| `Hibearnate.cs` | Native helpers: power settings, the requests that keep the system and the screen on, hotkeys, lid and display events, Claude Code activity, stuck keys. |
+| `Hibearnate.cs` | Native helpers: power settings, the requests that keep the system and the screen on, hotkeys, lid and display events, Claude Code activity, stuck keys, the System log read for thermal hibernates. |
 | `BearIcon.ps1` | Draws the bear for the tray and for the shortcut icon. |
 | `Busy.ps1` | Tells Auto that a tool is busy, for a time limit. |
 | `restart-commands.example.json` | The first content of your list of restart commands. |
