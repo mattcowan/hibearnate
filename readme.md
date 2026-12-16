@@ -218,6 +218,20 @@ The app only sends key-ups. It does not send a key-down or a mouse button event,
 
 If a stuck Windows key is released, the Start menu can open.
 
+### Screen on/off loop warning
+
+Sometimes the screen turns off and then comes on again by itself, again and again. A monitor, a dock or a cable can cause this, for example when a monitor goes to sleep and drops its connection. While this loop continues, the laptop cannot go into its low-power state, and it stays warm.
+
+The app counts each time the screen turns off. If the screen turns off 8 times or more in 10 minutes, the app writes this line to the log:
+
+```
+WARNING: display loop, 8 offs in 10 minutes
+```
+
+The app also shows a notification. It shows the notification when the screen comes on again, so that the notification does not show while the screen is off. While the loop continues, the app writes the log line again one time each hour, with the count. It does not show a second notification. When the screen turns off fewer than 8 times in 10 minutes for 30 minutes, the app writes "Display loop ended" to the log. If a new loop starts after this, the app shows a new notification.
+
+On the laptop where this app started, normal use turned the screen off at most 4 times in 10 minutes, and a loop turned it off 13 to 17 times. To change the limits, change the `DisplayLoop` values in the `$Config` block. The self-test does a check of the counter with made-up times.
+
 ### Restart other apps
 
 Some apps stop working correctly until you restart them. For example, the custom buttons of a Logitech mouse can stop working until LG HUB restarts. LG HUB runs as several processes, so a restart in Task Manager takes many steps. A restart command does all the steps at once.
