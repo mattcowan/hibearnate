@@ -1802,7 +1802,11 @@ $Window.add_DisplayChanged({
     Write-Log "Display $label"
     try {
         if ($Window.DisplayState -eq 0) {
-            $loop = Add-DisplayOff $DisplayLoop (Get-Date)
+            $now = Get-Date
+            # Usually the poll ends a loop. After a gap with no poll (a sleep),
+            # this off can be the first thing to see that the loop is over.
+            if (Update-DisplayLoop $DisplayLoop $now) { Write-Log 'Display loop ended' }
+            $loop = Add-DisplayOff $DisplayLoop $now
             if ($loop) {
                 Write-Log ('WARNING: display loop, {0} offs in {1} minutes' -f $DisplayLoop.Offs.Count, $Config.DisplayLoopWindowMinutes)
             }
