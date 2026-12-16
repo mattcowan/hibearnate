@@ -873,7 +873,8 @@ if ($SelfTest) {
         foreach ($w in $restart.Warnings) { "  WARNING: $w" }
         # Not $thermal: variable names ignore case, and $Thermal is the tray's state.
         $heat = Get-ThermalHistory
-        "Thermal hibernates in the last $($Config.ThermalHistoryDays) days: $(@($heat.Events).Count) (System log read in $($heat.Ms) ms, plus $ThermalPath)"
+        $source = if (Test-Path -LiteralPath $ThermalPath) { "plus $ThermalPath" } else { "no record yet at $ThermalPath" }
+        "Thermal hibernates in the last $($Config.ThermalHistoryDays) days: $(@($heat.Events).Count) (System log read in $($heat.Ms) ms, $source)"
         foreach ($e in $heat.Events) { "  $(Format-ThermalLine $e)" }
         if ($heat.Problem) { "  PROBLEM: $($heat.Problem)" }
     } finally {
