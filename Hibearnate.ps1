@@ -30,6 +30,10 @@
     count as busy. The dashboard stores that choice and makes the decision;
     this app only reads the column list and writes the setting.
 
+    After a start or a wake, the app reads the System log for thermal
+    hibernates (Kernel-Power 88) since its last check, logs each one, and
+    shows a note. -SelfTest lists those of the last 90 days.
+
     See readme.md for install steps and the reason behind each setting.
 
 .PARAMETER SelfTest
@@ -78,6 +82,11 @@ $Config = @{
     HibernateIdleLidClosed  = 2        # minutes idle before hibernating with the lid closed
     HibernateIdleLidOpen    = 10       # minutes idle before hibernating with the lid open
     BatteryFloorPercent     = 15       # at or below this on battery, Keep Working ends (Away, then idle hibernate)
+    ThermalReadMs           = 500      # limit on one read of the System log (a normal read takes under 100 ms)
+    ThermalHistoryDays      = 90       # thermal hibernates are counted over this many days
+    ThermalRetrySeconds     = 60       # after a failed read, try again this much later
+    ThermalRetries          = 5        # retries after a failed read, before waiting for the next wake
+    ThermalReadMax          = 1000     # events per read, newest first (90 days on the first laptop: 89)
     LogDir                  = Join-Path $env:LOCALAPPDATA 'Hibearnate'
 }
 $LogPath = Join-Path $Config.LogDir 'power-profiles.log'
@@ -89,6 +98,10 @@ $CommandsPath = Join-Path $Config.LogDir 'restart-commands.json'
 # here as <Name>.json. Busy.ps1 carries its own copy of the name rule.
 $LeaseDir = Join-Path $Config.LogDir 'leases'
 $LeaseNamePattern = '^[A-Za-z0-9][A-Za-z0-9._-]{0,23}\z'  # \z: $ also matches before a final newline
+# The thermal hibernates found so far and the time of the last check. The
+# System log keeps only a few weeks on some laptops, so the 90-day count needs
+# this record.
+$ThermalPath = Join-Path $Config.LogDir 'thermal-events.json'
 
 $SUB_BUTTONS = [guid]'4f971e89-eebd-4455-a8de-9e59040e7347'
 $SUB_SLEEP   = [guid]'238c9fa8-0aad-41ed-83f4-97be242c8f20'
@@ -149,6 +162,268 @@ function Format-Minutes([int]$Minutes) {
     if ($hours -eq 1) { $parts += '1 hour' } elseif ($hours -gt 1) { $parts += "$hours hours" }
     if ($rest -eq 1) { $parts += '1 minute' } elseif ($rest -gt 1) { $parts += "$rest minutes" }
     return $parts -join ' '
+}
+
+# ---------------------------------------------------------------- thermal hibernates
+
+# Event log times are ISO 8601 in UTC ("2026-12-14T22:32:42.9475129Z").
+function ConvertTo-UtcTime([string]$Text) {
+    [datetime]::Parse($Text, [System.Globalization.CultureInfo]::InvariantCulture,
+        [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal')
+}
+
+# Keeps an error message on one log line: ConvertFrom-Json, for one, quotes
+# the bad text with its line breaks.
+function Format-OneLine([string]$Text) {
+    # \p{C} has no line separators: U+2028 and U+2029 are \p{Zl} and \p{Zp}.
+    return ($Text -replace '[\p{C}\p{Zl}\p{Zp}]+', ' ').Trim()
+}
+
+# Event data is text from the System log: keep it to one short line.
+function Format-EventText([string]$Text) {
+    $clean = Format-OneLine $Text
+    if ($clean.Length -gt 80) { $clean = $clean.Substring(0, 80) }
+    return $clean
+}
+
+# Kernel-Power 41's SleepInProgress: a number on current Windows (0 = no
+# sleep in progress; 5 was seen after a hibernate that lost power). Accept
+# hex and true/false as well, so another build's format does not read as set.
+function Test-SleepInProgress([string]$Value) {
+    $v = "$Value".Trim()
+    if ($v -match '^(?i)true$') { return $true }
+    if ($v -match '^(?i)0x([0-9a-f]{1,15})$') { return [Convert]::ToInt64($Matches[1], 16) -ne 0 }
+    $n = [long]0
+    if ([long]::TryParse($v, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return $n -ne 0 }
+    return $false
+}
+
+# Turns Kernel-Power event XML (88 thermal hibernate, 40 driver stopped the
+# transition, 41 unexpected shutdown, 107 resumed; from KernelPowerLog.Read or
+# a wevtutil export) into one object per thermal hibernate (88):
+#   Time       the event's SystemTime, as written; also the key in the record
+#   Zone, Hot  ThermalZoneDeviceInstance and _HOT (raw: the unit is not documented)
+#   Driver     the driver of a Kernel-Power 40 within 1 minute after it and
+#              before the next 88 or 107, if any. Some drivers log 40 on most
+#              sleeps, so only that window links it.
+#   PowerLost  a Kernel-Power 41 with SleepInProgress set came after it, within
+#              24 hours and before the next 88 or 107: the power went off during
+#              the transition (the next start logs 41 for an unexpected
+#              shutdown). A 107 means the hibernate ended in a resume, so a
+#              later 41 belongs to another sleep.
+function ConvertTo-ThermalHibernates([string[]]$EventXml) {
+    $events = @(foreach ($s in $EventXml) {
+        $x = [xml]$s
+        $data = @{}
+        foreach ($d in $x.GetElementsByTagName('Data')) { $data[$d.GetAttribute('Name')] = $d.InnerText }
+        $time = $x.GetElementsByTagName('TimeCreated')[0].GetAttribute('SystemTime')
+        [pscustomobject]@{
+            Id      = [int]$x.GetElementsByTagName('EventID')[0].InnerText
+            Time    = $time
+            TimeUtc = ConvertTo-UtcTime $time
+            Data    = $data
+        }
+    }) | Sort-Object TimeUtc
+    $heat = @($events | Where-Object { $_.Id -eq 88 })
+    foreach ($h in $heat) {
+        $next = $events | Where-Object { ($_.Id -eq 88 -or $_.Id -eq 107) -and $_.TimeUtc -gt $h.TimeUtc } | Select-Object -First 1
+        $driver = $events | Where-Object {
+            $_.Id -eq 40 -and $_.TimeUtc -ge $h.TimeUtc -and ($_.TimeUtc - $h.TimeUtc).TotalMinutes -le 1 -and
+            (-not $next -or $_.TimeUtc -lt $next.TimeUtc)
+        } | Select-Object -First 1
+        $lost = $events | Where-Object {
+            $_.Id -eq 41 -and $_.TimeUtc -gt $h.TimeUtc -and ($_.TimeUtc - $h.TimeUtc).TotalHours -le 24 -and
+            (-not $next -or $_.TimeUtc -lt $next.TimeUtc) -and (Test-SleepInProgress $_.Data['SleepInProgress'])
+        } | Select-Object -First 1
+        [pscustomobject]@{
+            Time      = $h.Time
+            Zone      = Format-EventText $h.Data['ThermalZoneDeviceInstance']
+            Hot       = Format-EventText $h.Data['_HOT']
+            Driver    = if ($driver) { Format-EventText ($driver.Data['DriverName'] -replace '^\\Driver\\', '') } else { '' }
+            PowerLost = [bool]$lost
+        }
+    }
+}
+
+# The record: @{ LastCheck = [datetime] UTC or $null; Events = @(...); Problem = '';
+# SavedUtc = the damaged file's write time or $null }. A missing file is a
+# first run. A damaged one is reported and replaced; the caller still notes
+# the events after its write time.
+function Read-ThermalRecord {
+    $result = @{ LastCheck = $null; Events = @(); Problem = ''; SavedUtc = $null }
+    if (-not (Test-Path -LiteralPath $ThermalPath)) { return $result }
+    try {
+        $json = [System.IO.File]::ReadAllText($ThermalPath) | ConvertFrom-Json
+        $lastCheck = ConvertTo-UtcTime ([string]$json.LastCheck)
+        # Without its Events list the record would keep LastCheck and lose the
+        # history. An empty list ([]) is a normal record.
+        if ($json.Events -isnot [array]) { throw 'it has no Events list' }
+        $events = @($json.Events | Where-Object { $_ })
+        foreach ($e in $events) { $null = ConvertTo-UtcTime ([string]$e.Time) }
+        $result.LastCheck = $lastCheck
+        $result.Events = $events
+    } catch {
+        $result.Problem = "$ThermalPath is damaged ($(Format-OneLine $_.Exception.Message))"
+        # Without a write time, every event counts as old and gets no note.
+        try { $result.SavedUtc = [System.IO.File]::GetLastWriteTimeUtc($ThermalPath) } catch { $result.SavedUtc = $null }
+    }
+    return $result
+}
+
+# Written to a .tmp file first and then moved over the record, so a crash
+# leaves the old record or the new one, never half of one.
+function Save-ThermalRecord([datetime]$LastCheck, $Events) {
+    $json = ConvertTo-Json -Depth 4 ([ordered]@{
+        LastCheck = $LastCheck.ToUniversalTime().ToString('o')
+        Events    = @($Events | ForEach-Object {
+            [ordered]@{ Time = $_.Time; Zone = $_.Zone; Hot = $_.Hot; Driver = $_.Driver; PowerLost = [bool]$_.PowerLost }
+        })
+    })
+    $tmp = "$ThermalPath.tmp"
+    [System.IO.File]::WriteAllText($tmp, $json)
+    # [NullString]: PowerShell passes $null to a .NET string parameter as "",
+    # and Replace refuses "" as the backup path.
+    if (Test-Path -LiteralPath $ThermalPath) { [System.IO.File]::Replace($tmp, $ThermalPath, [NullString]::Value) }
+    else { [System.IO.File]::Move($tmp, $ThermalPath) }
+}
+
+# Not $Event: that is an automatic variable in PowerShell.
+function Format-ThermalLine($Hibernate) {
+    $line = 'thermal hibernate at {0:yyyy-MM-dd HH:mm:ss}, zone {1}, _HOT={2}' -f (ConvertTo-UtcTime $Hibernate.Time).ToLocalTime(), $Hibernate.Zone, $Hibernate.Hot
+    if ($Hibernate.Driver) { $line += ", driver $($Hibernate.Driver) stopped the transition" }
+    if ($Hibernate.PowerLost) { $line += ', the power went off before it finished' }
+    return $line
+}
+
+# "Intel(R) Innovation Platform Framework: TMEM" -> "memory sensor".
+function Format-ThermalZone([string]$Zone) {
+    $name = ($Zone -split ':')[-1].Trim()
+    switch ($name) {
+        'TMEM' { return 'memory sensor' }
+        'TCPU' { return 'processor sensor' }
+        ''     { return 'unknown sensor' }
+        default { return "sensor $name" }
+    }
+}
+
+# One note for all the thermal hibernates that one check found.
+function Format-ThermalNote($New, [int]$Count) {
+    $first = $New[0]
+    $at = (ConvertTo-UtcTime $first.Time).ToLocalTime()
+    $when = if ($at.Date -eq (Get-Date).Date) { $at.ToString('HH:mm') } else { $at.ToString('yyyy-MM-dd HH:mm') }
+    $text = "The laptop hibernated because of heat ($(Format-ThermalZone $first.Zone)) at $when"
+    $more = $New.Count - 1
+    if ($more -eq 1) { $text += ', and 1 more time after that' } elseif ($more -gt 1) { $text += ", and $more more times after that" }
+    $text += '.'
+    # With more than one hibernate, the driver or the power loss can belong
+    # to a later one: do not tie it to the first one's time and sensor.
+    $which = if ($New.Count -eq 1) { 'it' } else { 'one of them' }
+    $driver = $New | Where-Object { $_.Driver } | Select-Object -First 1
+    if ($driver) { $text += " A driver ($($driver.Driver)) blocked $which." }
+    if ($New | Where-Object { $_.PowerLost }) { $text += " The power went off before $which finished." }
+    $tail = $(if ($Count -eq 1) { ' 1 time' } else { " $Count times" }) + " in $($Config.ThermalHistoryDays) days. See the log."
+    # A balloon's text holds at most 255 characters. Long zone and driver
+    # names can pass that: shorten the middle, keep the count and the pointer.
+    $room = 255 - $tail.Length
+    if ($text.Length -gt $room) { $text = $text.Substring(0, $room - 3) + '...' }
+    return $text + $tail
+}
+
+# The XML of the Kernel-Power events ConvertTo-ThermalHibernates uses, since
+# $SinceUtc, oldest first. Throws when the read fails or takes longer than
+# ThermalReadMs. When the read stops at ThermalReadMax events it keeps the
+# newest, so the oldest thermal hibernates of the period can be missing: say so.
+function Read-ThermalEvents([datetime]$SinceUtc) {
+    $xml = [Hibearnate.KernelPowerLog]::Read([int[]](88, 40, 41, 107), $SinceUtc, $Config.ThermalReadMs, $Config.ThermalReadMax)
+    if ($xml.Length -ge $Config.ThermalReadMax) {
+        Write-Log ("WARNING: the System log held {0} or more Kernel-Power events since {1:yyyy-MM-dd HH:mm}; only the newest {0} were read" -f $Config.ThermalReadMax, $SinceUtc.ToLocalTime())
+    }
+    return $xml
+}
+
+# Reads the System log for thermal hibernates since the last check, logs each
+# new one, and shows one note for them. Runs at start and after each wake, on
+# the UI thread; KernelPowerLog.Read limits the wait to ThermalReadMs. The
+# first check ever (no record) records what the System log still holds and
+# logs it, without a note: those events are old news. A damaged record does
+# the same, but notes the events after the damaged file's write time.
+function Invoke-ThermalCheck([string]$Why) {
+    $now = [datetime]::UtcNow
+    $record = Read-ThermalRecord
+    if ($record.Problem) { Write-Log "WARNING: $($record.Problem); starting a new record" }
+    $first = $null -eq $record.LastCheck
+    # 10 minutes of overlap: an event can reach the log a moment after its
+    # time. The record removes the repeats.
+    $since = if ($first) { $now.AddDays(-$Config.ThermalHistoryDays) } else { $record.LastCheck.AddMinutes(-10) }
+    # A start or a wake begins a new run of failures: its own warning and its
+    # own retries, so a read that stays broken is reported once per wake.
+    if ($Why -ne 'retry') { $Thermal.Failures = 0 }
+    try {
+        $found = @(ConvertTo-ThermalHibernates (Read-ThermalEvents $since))
+    } catch {
+        # One warning per run of failures. Retry a few times (the event log
+        # can be slow right after a boot), then wait for the next wake.
+        $Thermal.Failures++
+        if ($Thermal.Failures -eq 1) { Write-Log "WARNING: could not read thermal hibernates from the System log ($Why): $(Format-OneLine $_.Exception.Message)" }
+        # Failures 1 to ThermalRetries each get a retry: 1 read + ThermalRetries retries.
+        $Thermal.RetryAt = if ($Thermal.Failures -le $Config.ThermalRetries) { (Get-Date).AddSeconds($Config.ThermalRetrySeconds) } else { $null }
+        return
+    }
+    $Thermal.Failures = 0
+    # After a wake, read once more a minute later: the 88 is written before
+    # the hibernate and can reach the log after this read. The record removes
+    # the repeats. Only a wake gets the second read, so it never repeats.
+    $Thermal.RetryAt = if ($Why -eq 'wake') { (Get-Date).AddSeconds($Config.ThermalRetrySeconds) } else { $null }
+    $known = @{}
+    foreach ($e in $record.Events) { $known[[string]$e.Time] = $true }
+    $new = @($found | Where-Object { -not $known.ContainsKey($_.Time) })
+    $cut = $now.AddDays(-$Config.ThermalHistoryDays)
+    $events = @(@($record.Events) + $new | Where-Object { (ConvertTo-UtcTime $_.Time) -ge $cut })
+    foreach ($h in $new) { Write-Log "WARNING: $(Format-ThermalLine $h)" }
+    try {
+        Save-ThermalRecord $now $events
+    } catch {
+        Write-Log "WARNING: could not save $ThermalPath, so the next check can report these events again: $($_.Exception.Message)"
+    }
+    if ($new.Count -eq 0) { return }
+    # A first run notes nothing: those events are old news. A damaged record
+    # notes the events after the damaged file's write time, so a hibernate
+    # after the damage still gets a note. One between the last good save and
+    # the damage does not: the damaged file cannot say when that save was.
+    $toNote = if (-not $first) { $new }
+              elseif ($record.SavedUtc) { @($new | Where-Object { (ConvertTo-UtcTime $_.Time) -ge $record.SavedUtc }) }
+              else { @() }
+    $old = $new.Count - @($toNote).Count
+    if ($old -gt 0) {
+        $what = if ($record.Problem) { 'Rebuilt the thermal record' } else { 'First thermal check' }
+        Write-Log "${what}: recorded $old earlier thermal hibernates from the System log, without a notification"
+    }
+    if (@($toNote).Count -gt 0) {
+        Show-Note (Format-ThermalNote @($toNote) $events.Count)
+    }
+}
+
+# For the self-test: the thermal hibernates of the last ThermalHistoryDays,
+# from the System log and the record together. Does not write the record
+# (Read-ThermalEvents can add one log line).
+function Get-ThermalHistory {
+    $result = @{ Events = @(); Ms = 0; Problem = '' }
+    $cut = [datetime]::UtcNow.AddDays(-$Config.ThermalHistoryDays)
+    $record = Read-ThermalRecord
+    if ($record.Problem) { $result.Problem = $record.Problem }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $fromLog = @()
+    try {
+        $fromLog = @(ConvertTo-ThermalHibernates (Read-ThermalEvents $cut))
+    } catch {
+        # Keep a damaged-record problem too: then neither source gave history.
+        $result.Problem = @($result.Problem, "could not read the System log: $(Format-OneLine $_.Exception.Message)" | Where-Object { $_ }) -join '; '
+    }
+    $result.Ms = $sw.ElapsedMilliseconds
+    $byTime = @{}
+    foreach ($e in @($record.Events) + $fromLog) { $byTime[[string]$e.Time] = $e }  # the log's copy wins
+    $result.Events = @($byTime.Values | Where-Object { (ConvertTo-UtcTime $_.Time) -ge $cut } | Sort-Object { ConvertTo-UtcTime $_.Time })
+    return $result
 }
 
 # Records the settings this app changes, as they were before its first run, so
@@ -752,6 +1027,12 @@ if ($SelfTest) {
         }
         foreach ($p in $restart.Problems) { "  PROBLEM: $p" }
         foreach ($w in $restart.Warnings) { "  WARNING: $w" }
+        # Not $thermal: variable names ignore case, and $Thermal is the tray's state.
+        $heat = Get-ThermalHistory
+        $source = if (Test-Path -LiteralPath $ThermalPath) { "plus $ThermalPath" } else { "no record yet at $ThermalPath" }
+        "Thermal hibernates in the last $($Config.ThermalHistoryDays) days: $(@($heat.Events).Count) (System log read in $($heat.Ms) ms, $source)"
+        foreach ($e in $heat.Events) { "  $(Format-ThermalLine $e)" }
+        if ($heat.Problem) { "  PROBLEM: $($heat.Problem)" }
     } finally {
         # Release and close the handle: in an interactive shell the process
         # lives on, and an open handle would outlive this run.
@@ -797,6 +1078,7 @@ $State = @{
 $Activity = New-Object Hibearnate.ClaudeActivity 'claude.exe'
 $State.LastDisplayOn = $null
 $State.NoBaseline = $false   # true while the originals could not be recorded (no setting is changed)
+$Thermal = @{ Failures = 0; RetryAt = $null }  # failed System log reads in a row, and when to try again
 $State.LastPoll = $null      # time of the last wake check (poll or lid event), to spot a wake
 $State.LastResume = $null    # time of the last wake, caps the idle time
 $DisplayLoop = New-DisplayLoopState  # display offs in the last DisplayLoopWindowMinutes, for the loop warning
@@ -1240,11 +1522,20 @@ function Read-ScreenOnMinutes {
 # hibernate is canceled and the Away timers apply instead.
 function Update-WakeState {
     $now = Get-Date
+    $woke = $false
     if ($State.LastPoll -and ($now - $State.LastPoll).TotalSeconds -gt 3 * $Config.PollSeconds) {
         $State.LastResume = $now
         Write-Log "Woke after $(Format-Span ($now - $State.LastPoll)) without a check"
+        $woke = $true
     }
     $State.LastPoll = $now
+    # A thermal hibernate ends in a wake (or, when the power went off, in a
+    # start). A failed read, and the second read after a wake, run from here
+    # at the next poll after RetryAt.
+    if ($woke -or ($Thermal.RetryAt -and $now -ge $Thermal.RetryAt)) {
+        # Its own catch: the rest of the poll must run whatever happens here.
+        try { Invoke-ThermalCheck $(if ($woke) { 'wake' } else { 'retry' }) } catch { Write-Log "ERROR in thermal check: $_" }
+    }
 }
 
 function Invoke-Poll {
@@ -1888,6 +2179,8 @@ try {
 Set-Effective 'Away' 'launch'
 Update-Tray
 try { Sync-RestartCommands } catch { Write-Log "ERROR loading restart commands: $_" }
+# A start can follow a thermal hibernate in which the power went off.
+try { Invoke-ThermalCheck 'start' } catch { Write-Log "ERROR in thermal check: $_" }
 $Timer.Start()
 $ShowTimer.Start()
 

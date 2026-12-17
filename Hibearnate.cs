@@ -5,6 +5,8 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Diagnostics.Eventing.Reader;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -627,6 +629,132 @@ namespace Hibearnate
                     return Encoding.UTF8.GetString(buffer.ToArray()).TrimStart((char)0xFEFF);
                 }
             }
+        }
+    }
+
+    // Reads Kernel-Power events from the System log, for the thermal hibernate
+    // report. The System log is readable without admin rights.
+    //
+    // Same shape as DashboardHttp: the read runs on a thread pool thread and
+    // the caller (the tray's UI thread) waits for it for totalMs at most, then
+    // cancels it. A normal read takes under 100 ms, but the event log service
+    // can be slow right after a boot, and the UI thread must not wait on it.
+    public static class KernelPowerLog
+    {
+        // Returns the events' XML (EventLogRecord.ToXml), oldest first: at
+        // most maxEvents, the newest ones. The caller parses the XML, so a
+        // saved export (wevtutil /f:xml) goes through the same code in tests.
+        public static string[] Read(int[] ids, DateTime sinceUtc, int totalMs, int maxEvents)
+        {
+            if (ids == null || ids.Length == 0)
+            {
+                throw new ArgumentException("no event ids");
+            }
+            StringBuilder idTest = new StringBuilder();
+            foreach (int id in ids)
+            {
+                if (idTest.Length > 0)
+                {
+                    idTest.Append(" or ");
+                }
+                idTest.Append("EventID=").Append(id.ToString(CultureInfo.InvariantCulture));
+            }
+            string since = sinceUtc.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+            string xpath = "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (" + idTest +
+                ") and TimeCreated[@SystemTime>='" + since + "']]]";
+            EventLogQuery query =
+                new EventLogQuery("System", PathType.LogName, xpath);
+            // Newest first, so the cap drops the oldest events.
+            query.ReverseDirection = true;
+
+            // The reader is created on the pool thread (opening the query can
+            // block too); the state lets the caller cancel it.
+            ReadState state = new ReadState();
+            Func<string[]> read = delegate { return ReadAll(query, state, maxEvents); };
+            Task<string[]> task = Task.Run<string[]>(read);
+            bool finished;
+            try
+            {
+                finished = task.Wait(totalMs);
+            }
+            catch (AggregateException e)
+            {
+                throw new InvalidOperationException(e.GetBaseException().Message, e.GetBaseException());
+            }
+            if (!finished)
+            {
+                EventLogReader reader;
+                lock (state)
+                {
+                    state.Canceled = true;
+                    reader = state.Reader;
+                }
+                // A timeout while the pool thread is still in the
+                // EventLogReader constructor leaves no reader to cancel:
+                // Canceled makes that thread close the reader without reading
+                // (ReadEvent() has no time limit of its own), so a retry never
+                // runs beside an old read.
+                if (reader != null)
+                {
+                    try
+                    {
+                        reader.CancelReading();
+                    }
+                    catch (Exception)
+                    {
+                        // The task ends by itself later; the caller has moved on.
+                    }
+                }
+                Action<Task<string[]>> observe = delegate(Task<string[]> t) { GC.KeepAlive(t.Exception); };
+                task.ContinueWith(observe, TaskContinuationOptions.OnlyOnFaulted);
+                throw new TimeoutException("no answer from the System log within " + totalMs + " ms");
+            }
+            return task.Result;
+        }
+
+        // Shared by the caller and the pool thread; both lock it.
+        private sealed class ReadState
+        {
+            public EventLogReader Reader;
+            public bool Canceled;
+        }
+
+        private static string[] ReadAll(EventLogQuery query,
+            ReadState state, int maxEvents)
+        {
+            List<string> found = new List<string>();
+            using (EventLogReader reader = new EventLogReader(query))
+            {
+                lock (state)
+                {
+                    if (state.Canceled)
+                    {
+                        // The caller timed out while the reader opened.
+                        return new string[0];
+                    }
+                    state.Reader = reader;
+                }
+                while (found.Count < maxEvents)
+                {
+                    lock (state)
+                    {
+                        if (state.Canceled)
+                        {
+                            break;
+                        }
+                    }
+                    using (EventRecord record = reader.ReadEvent())
+                    {
+                        if (record == null)
+                        {
+                            break;
+                        }
+                        found.Add(record.ToXml());
+                    }
+                }
+            }
+            found.Reverse();
+            return found.ToArray();
         }
     }
 
