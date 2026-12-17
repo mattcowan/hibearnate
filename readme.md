@@ -295,12 +295,19 @@ WARNING: thermal hibernate at 2026-12-14 17:36:43, zone Intel(R) Innovation Plat
 
 - **zone** is the temperature sensor that started the hibernate.
 - **_HOT** is the limit of that sensor, as Windows writes it. The unit is not documented. The value 361 is possibly in kelvin (88 degrees Celsius).
-- **driver** is a driver that stopped the transition in the minute after the event (Kernel-Power 40). Some drivers stop most sleep transitions, so the app does not use a Kernel-Power 40 that comes later.
-- **the power went off before it finished** shows when the next start wrote Kernel-Power 41 (unexpected shutdown) during a hibernate. A Kernel-Power 107 (resume) between the two events means that the hibernate finished, so the app does not show this text then.
+- **driver** is a driver that stopped the transition in the minute after the event (Kernel-Power 40), before the next thermal hibernate or resume (Kernel-Power 107). Some drivers stop most sleep transitions, so the app does not use a Kernel-Power 40 that comes later.
+- **the power went off before it finished** shows when the next start wrote Kernel-Power 41 (unexpected shutdown) during a hibernate. All of these conditions are necessary:
+  - The Kernel-Power 41 has `SleepInProgress` set (not 0).
+  - The Kernel-Power 41 comes in the 24 hours after the event.
+  - No Kernel-Power 107 (resume) and no other thermal hibernate comes between the two events. A resume means that the hibernate finished.
 
 The app also shows one notification for each check, for example: "The laptop hibernated because of heat (memory sensor) at 17:32. A driver (vpcivsp) blocked it. 4 times in 90 days. See the log."
 
 The System log keeps only some weeks of events on some laptops. So the app keeps its own record of the events of the last 90 days and the time of its last check, in `%LOCALAPPDATA%\Hibearnate\thermal-events.json`. The app does not report an event two times, also after a restart. On its first start, the app records the events that are in the System log and writes them to the log, but it does not show a notification for them. If the record is damaged, the app writes a warning to the log and starts a new record in the same way. It shows a notification only for the events after the last change to the damaged file.
+
+If one check finds more than one thermal hibernate, the notification gives the time and the sensor of the first one. Then a driver or a power loss can be of a different one, so the text says "one of them". The log has the details of each event.
+
+After a wake, the app reads the System log again one minute later. Windows can write the event to the log after the first read. The app does not report an event two times.
 
 The read stops after 500 ms. If the read fails, the app writes one warning to the log and tries again each minute, a maximum of 5 times. Then it tries again at the next wake, with a new warning and 5 new tries. If the System log has more than 1000 Kernel-Power events for the period, the app reads only the newest 1000 and writes a warning to the log.
 

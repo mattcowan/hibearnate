@@ -198,8 +198,9 @@ function Test-SleepInProgress([string]$Value) {
 # a wevtutil export) into one object per thermal hibernate (88):
 #   Time       the event's SystemTime, as written; also the key in the record
 #   Zone, Hot  ThermalZoneDeviceInstance and _HOT (raw: the unit is not documented)
-#   Driver     the driver of a Kernel-Power 40 within 1 minute after it, if any.
-#              Some drivers log 40 on most sleeps, so only that window links it.
+#   Driver     the driver of a Kernel-Power 40 within 1 minute after it and
+#              before the next 88 or 107, if any. Some drivers log 40 on most
+#              sleeps, so only that window links it.
 #   PowerLost  a Kernel-Power 41 with SleepInProgress set came after it, within
 #              24 hours and before the next 88 or 107: the power went off during
 #              the transition (the next start logs 41 for an unexpected
@@ -220,10 +221,11 @@ function ConvertTo-ThermalHibernates([string[]]$EventXml) {
     }) | Sort-Object TimeUtc
     $heat = @($events | Where-Object { $_.Id -eq 88 })
     foreach ($h in $heat) {
-        $driver = $events | Where-Object {
-            $_.Id -eq 40 -and $_.TimeUtc -ge $h.TimeUtc -and ($_.TimeUtc - $h.TimeUtc).TotalMinutes -le 1
-        } | Select-Object -First 1
         $next = $events | Where-Object { ($_.Id -eq 88 -or $_.Id -eq 107) -and $_.TimeUtc -gt $h.TimeUtc } | Select-Object -First 1
+        $driver = $events | Where-Object {
+            $_.Id -eq 40 -and $_.TimeUtc -ge $h.TimeUtc -and ($_.TimeUtc - $h.TimeUtc).TotalMinutes -le 1 -and
+            (-not $next -or $_.TimeUtc -lt $next.TimeUtc)
+        } | Select-Object -First 1
         $lost = $events | Where-Object {
             $_.Id -eq 41 -and $_.TimeUtc -gt $h.TimeUtc -and ($_.TimeUtc - $h.TimeUtc).TotalHours -le 24 -and
             (-not $next -or $_.TimeUtc -lt $next.TimeUtc) -and (Test-SleepInProgress $_.Data['SleepInProgress'])
@@ -240,14 +242,17 @@ function ConvertTo-ThermalHibernates([string[]]$EventXml) {
 
 # The record: @{ LastCheck = [datetime] UTC or $null; Events = @(...); Problem = '';
 # SavedUtc = the damaged file's write time or $null }. A missing file is a
-# first run. A damaged one is reported and replaced; its write time is the
-# last save, so the caller still notes the events after it.
+# first run. A damaged one is reported and replaced; the caller still notes
+# the events after its write time.
 function Read-ThermalRecord {
     $result = @{ LastCheck = $null; Events = @(); Problem = ''; SavedUtc = $null }
     if (-not (Test-Path -LiteralPath $ThermalPath)) { return $result }
     try {
         $json = [System.IO.File]::ReadAllText($ThermalPath) | ConvertFrom-Json
         $lastCheck = ConvertTo-UtcTime ([string]$json.LastCheck)
+        # Without its Events list the record would keep LastCheck and lose the
+        # history. An empty list ([]) is a normal record.
+        if ($json.Events -isnot [array]) { throw 'it has no Events list' }
         $events = @($json.Events | Where-Object { $_ })
         foreach ($e in $events) { $null = ConvertTo-UtcTime ([string]$e.Time) }
         $result.LastCheck = $lastCheck
@@ -305,9 +310,12 @@ function Format-ThermalNote($New, [int]$Count) {
     $more = $New.Count - 1
     if ($more -eq 1) { $text += ', and 1 more time after that' } elseif ($more -gt 1) { $text += ", and $more more times after that" }
     $text += '.'
+    # With more than one hibernate, the driver or the power loss can belong
+    # to a later one: do not tie it to the first one's time and sensor.
+    $which = if ($New.Count -eq 1) { 'it' } else { 'one of them' }
     $driver = $New | Where-Object { $_.Driver } | Select-Object -First 1
-    if ($driver) { $text += " A driver ($($driver.Driver)) blocked it." }
-    if ($New | Where-Object { $_.PowerLost }) { $text += ' The power went off before it finished.' }
+    if ($driver) { $text += " A driver ($($driver.Driver)) blocked $which." }
+    if ($New | Where-Object { $_.PowerLost }) { $text += " The power went off before $which finished." }
     $tail = $(if ($Count -eq 1) { ' 1 time' } else { " $Count times" }) + " in $($Config.ThermalHistoryDays) days. See the log."
     # A balloon's text holds at most 255 characters. Long zone and driver
     # names can pass that: shorten the middle, keep the count and the pointer.
@@ -333,7 +341,7 @@ function Read-ThermalEvents([datetime]$SinceUtc) {
 # the UI thread; KernelPowerLog.Read limits the wait to ThermalReadMs. The
 # first check ever (no record) records what the System log still holds and
 # logs it, without a note: those events are old news. A damaged record does
-# the same, but notes the events after the damaged file's last save.
+# the same, but notes the events after the damaged file's write time.
 function Invoke-ThermalCheck([string]$Why) {
     $now = [datetime]::UtcNow
     $record = Read-ThermalRecord
@@ -357,7 +365,10 @@ function Invoke-ThermalCheck([string]$Why) {
         return
     }
     $Thermal.Failures = 0
-    $Thermal.RetryAt = $null
+    # After a wake, read once more a minute later: the 88 is written before
+    # the hibernate and can reach the log after this read. The record removes
+    # the repeats. Only a wake gets the second read, so it never repeats.
+    $Thermal.RetryAt = if ($Why -eq 'wake') { (Get-Date).AddSeconds($Config.ThermalRetrySeconds) } else { $null }
     $known = @{}
     foreach ($e in $record.Events) { $known[[string]$e.Time] = $true }
     $new = @($found | Where-Object { -not $known.ContainsKey($_.Time) })
@@ -371,8 +382,9 @@ function Invoke-ThermalCheck([string]$Why) {
     }
     if ($new.Count -eq 0) { return }
     # A first run notes nothing: those events are old news. A damaged record
-    # notes the events after the file's last save (its write time), so a
-    # damaged file does not hide a new hibernate.
+    # notes the events after the damaged file's write time, so a hibernate
+    # after the damage still gets a note. One between the last good save and
+    # the damage does not: the damaged file cannot say when that save was.
     $toNote = if (-not $first) { $new }
               elseif ($record.SavedUtc) { @($new | Where-Object { (ConvertTo-UtcTime $_.Time) -ge $record.SavedUtc }) }
               else { @() }
@@ -399,7 +411,8 @@ function Get-ThermalHistory {
     try {
         $fromLog = @(ConvertTo-ThermalHibernates (Read-ThermalEvents $cut))
     } catch {
-        $result.Problem = "could not read the System log: $(Format-OneLine $_.Exception.Message)"
+        # Keep a damaged-record problem too: then neither source gave history.
+        $result.Problem = @($result.Problem, "could not read the System log: $(Format-OneLine $_.Exception.Message)" | Where-Object { $_ }) -join '; '
     }
     $result.Ms = $sw.ElapsedMilliseconds
     $byTime = @{}
@@ -1401,8 +1414,8 @@ function Update-WakeState {
     }
     $State.LastPoll = $now
     # A thermal hibernate ends in a wake (or, when the power went off, in a
-    # start). A failed read is tried again from here, at the next poll after
-    # RetryAt.
+    # start). A failed read, and the second read after a wake, run from here
+    # at the next poll after RetryAt.
     if ($woke -or ($Thermal.RetryAt -and $now -ge $Thermal.RetryAt)) {
         # Its own catch: the rest of the poll must run whatever happens here.
         try { Invoke-ThermalCheck $(if ($woke) { 'wake' } else { 'retry' }) } catch { Write-Log "ERROR in thermal check: $_" }

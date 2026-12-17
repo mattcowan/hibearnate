@@ -668,9 +668,9 @@ namespace Hibearnate
             query.ReverseDirection = true;
 
             // The reader is created on the pool thread (opening the query can
-            // block too); the holder lets the caller cancel it.
-            EventLogReader[] holder = new EventLogReader[1];
-            Func<string[]> read = delegate { return ReadAll(query, holder, maxEvents); };
+            // block too); the state lets the caller cancel it.
+            ReadState state = new ReadState();
+            Func<string[]> read = delegate { return ReadAll(query, state, maxEvents); };
             Task<string[]> task = Task.Run<string[]>(read);
             bool finished;
             try
@@ -684,14 +684,16 @@ namespace Hibearnate
             if (!finished)
             {
                 EventLogReader reader;
-                lock (holder)
+                lock (state)
                 {
-                    reader = holder[0];
+                    state.Canceled = true;
+                    reader = state.Reader;
                 }
                 // A timeout while the pool thread is still in the
-                // EventLogReader constructor leaves no reader to cancel. That
-                // thread then reads to the end by itself; maxEvents bounds the
-                // work, and the caller does not wait for it.
+                // EventLogReader constructor leaves no reader to cancel:
+                // Canceled makes that thread close the reader without reading
+                // (ReadEvent() has no time limit of its own), so a retry never
+                // runs beside an old read.
                 if (reader != null)
                 {
                     try
@@ -710,18 +712,37 @@ namespace Hibearnate
             return task.Result;
         }
 
+        // Shared by the caller and the pool thread; both lock it.
+        private sealed class ReadState
+        {
+            public EventLogReader Reader;
+            public bool Canceled;
+        }
+
         private static string[] ReadAll(EventLogQuery query,
-            EventLogReader[] holder, int maxEvents)
+            ReadState state, int maxEvents)
         {
             List<string> found = new List<string>();
             using (EventLogReader reader = new EventLogReader(query))
             {
-                lock (holder)
+                lock (state)
                 {
-                    holder[0] = reader;
+                    if (state.Canceled)
+                    {
+                        // The caller timed out while the reader opened.
+                        return new string[0];
+                    }
+                    state.Reader = reader;
                 }
                 while (found.Count < maxEvents)
                 {
+                    lock (state)
+                    {
+                        if (state.Canceled)
+                        {
+                            break;
+                        }
+                    }
                     using (EventRecord record = reader.ReadEvent())
                     {
                         if (record == null)
