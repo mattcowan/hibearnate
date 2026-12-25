@@ -712,6 +712,16 @@ namespace Hibearnate
             return task.Result;
         }
 
+        // The same read with no wait at all: it returns at once, and the caller
+        // looks at IsCompleted on a later poll. For a read whose answer is not
+        // needed now (the sleep report), so the UI thread pays nothing for it.
+        // The time limit still applies, so a stuck read ends by itself.
+        public static Task<string[]> ReadLater(int[] ids, DateTime sinceUtc, int totalMs, int maxEvents)
+        {
+            Func<string[]> read = delegate { return Read(ids, sinceUtc, totalMs, maxEvents); };
+            return Task.Run<string[]>(read);
+        }
+
         // Shared by the caller and the pool thread; both lock it.
         private sealed class ReadState
         {
@@ -755,6 +765,102 @@ namespace Hibearnate
             }
             found.Reverse();
             return found.ToArray();
+        }
+    }
+
+    // How full the memory is. Numbers only: no process is opened here.
+    public class MemoryInfo
+    {
+        public int UsedPercent;    // physical memory in use
+        public int CommitPercent;  // committed memory of the commit limit (RAM + page file)
+        public long TotalMb;
+        public long FreeMb;
+    }
+
+    public static class SystemHealth
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MEMORYSTATUSEX
+        {
+            public uint dwLength;
+            public uint dwMemoryLoad;
+            public ulong ullTotalPhys;
+            public ulong ullAvailPhys;
+            public ulong ullTotalPageFile;
+            public ulong ullAvailPageFile;
+            public ulong ullTotalVirtual;
+            public ulong ullAvailVirtual;
+            public ulong ullAvailExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX status);
+
+        public static MemoryInfo Memory()
+        {
+            MEMORYSTATUSEX m = new MEMORYSTATUSEX();
+            m.dwLength = (uint)Marshal.SizeOf(m);
+            if (!GlobalMemoryStatusEx(ref m))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            MemoryInfo info = new MemoryInfo();
+            info.UsedPercent = (int)m.dwMemoryLoad;
+            // Windows calls it "page file", but the number is the commit limit.
+            info.CommitPercent = m.ullTotalPageFile == 0 ? 0
+                : (int)(100 * (m.ullTotalPageFile - m.ullAvailPageFile) / m.ullTotalPageFile);
+            info.TotalMb = (long)(m.ullTotalPhys / 1048576);
+            info.FreeMb = (long)(m.ullAvailPhys / 1048576);
+            return info;
+        }
+
+        // The programs that hold the most private memory, all processes with
+        // one name counted together ("node 14x 6.1 GB"): a memory warning is
+        // only useful if it says what to close. Called once per warning, not on
+        // every poll.
+        public static string TopMemory(int count)
+        {
+            Dictionary<string, long> bytes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, int> copies = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (Process p in Process.GetProcesses())
+            {
+                using (p)
+                {
+                    try
+                    {
+                        string name = p.ProcessName;
+                        long size = p.PrivateMemorySize64;
+                        long sum;
+                        int n;
+                        bytes.TryGetValue(name, out sum);
+                        copies.TryGetValue(name, out n);
+                        bytes[name] = sum + size;
+                        copies[name] = n + 1;
+                    }
+                    catch (Exception)
+                    {
+                        // It ended between the list and the read.
+                    }
+                }
+            }
+            List<KeyValuePair<string, long>> list = new List<KeyValuePair<string, long>>(bytes);
+            list.Sort(delegate(KeyValuePair<string, long> a, KeyValuePair<string, long> b) { return b.Value.CompareTo(a.Value); });
+            StringBuilder text = new StringBuilder();
+            for (int i = 0; i < list.Count && i < count; i++)
+            {
+                if (text.Length > 0)
+                {
+                    text.Append(", ");
+                }
+                int n = copies[list[i].Key];
+                text.Append(list[i].Key);
+                if (n > 1)
+                {
+                    text.Append(' ').Append(n.ToString(CultureInfo.InvariantCulture)).Append('x');
+                }
+                text.Append(' ').Append((list[i].Value / 1073741824.0).ToString("0.0", CultureInfo.InvariantCulture)).Append(" GB");
+            }
+            return text.ToString();
         }
     }
 

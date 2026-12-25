@@ -3,6 +3,10 @@
 # parses, and Hibearnate.cs compiles with Add-Type. The checks are in
 # .github/scripts/compile-check.ps1, which also runs locally.
 #
+# Then logic-check.ps1 plays wakes, lid closes and work that ends through the
+# app's own functions, with a made-up clock and stand-ins for every Windows
+# call, and checks when the app would hibernate the laptop.
+#
 # windows-latest, not Linux with Mono: only Windows has the compiler that
 # Add-Type uses, and `shell: powershell` is Windows PowerShell 5.1 there
 # (`pwsh` would be PowerShell 7, the wrong host). Nothing here runs the app,
@@ -33,3 +37,7 @@ jobs:
       - name: Check scripts and compile the C# helper (Windows PowerShell 5.1)
         shell: powershell
         run: .\.github\scripts\compile-check.ps1
+
+      - name: Check when the app hibernates (made-up clock, no Windows call)
+        shell: powershell
+        run: .\.github\scripts\logic-check.ps1

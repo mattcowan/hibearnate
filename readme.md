@@ -72,12 +72,40 @@ A white badge in the lower right corner also marks Auto, so you can tell the mod
 
 When the timer ends, the app goes back to Away. When Auto sees that the work is done, it does the same. Then the app hibernates the laptop when nobody uses it:
 
-- If the lid is closed, the app hibernates after 2 minutes with no keyboard or mouse input.
+- If the lid is closed, the app hibernates after 2 minutes with no keyboard or mouse input. If you closed the lid a moment ago, the app waits 1 minute first. Windows usually hibernates the laptop for the lid in that time.
 - If the lid is open, the app hibernates after 10 minutes with no input.
 - If somebody uses the keyboard or the mouse first, the app cancels the hibernate. This prevents a hibernate when the lid is closed on a dock.
-- If the laptop wakes from hibernate or standby, the app does not hibernate it again at once. The Away timers apply instead.
+- If the laptop woke less than 15 minutes ago, the app does not hibernate it. A hibernate that waited before the laptop slept is canceled. The Away timers of Windows apply instead. See [After a wake](#after-a-wake).
 
 On battery, the charge can fall to 15% or less in Keep Working. Then the app goes back to Away and hibernates the laptop with the same idle rules. Auto does not go back to Keep Working while the charge stays at 15% or less. Windows also hibernates the laptop at 2% by itself.
+
+### After a wake
+
+The app never hibernates the laptop in the first 15 minutes after a wake. To change this time, change `WakeHoldMinutes` in `$Config`.
+
+This rule is only for the app. Windows can still put the laptop to sleep, for example when you close the lid, or when the Away timer ends (5 minutes with no input on battery, 15 minutes on AC).
+
+After each wake, the app writes to the log who asked for the sleep:
+
+```
+Sleep report: hibernate at 2026-12-24 23:10:05, asked for by the lid or the power button (Kernel-Power 42, reason 0), 3h 12m after the wake before it
+```
+
+The text after "asked for by" is one of these:
+
+| Text | Meaning |
+| --- | --- |
+| Hibearnate itself | This app hibernated the laptop, because work ended. |
+| the lid or the power button | You closed the lid or pressed the button. |
+| the Windows idle timer | A timer of Windows ended with no input. |
+| the program *name* | A different program asked Windows for the sleep. |
+| heat | The laptop was too hot. See [Thermal hibernate report](#thermal-hibernate-report). |
+| a low battery | Windows hibernated at its critical battery level. |
+| an unknown cause | Windows gave a reason that the app does not know. The number is in the text. |
+
+If the laptop goes to sleep again less than 5 minutes after a wake, and you did not close the lid or press a button, the app also writes a warning to the log and shows a notification. If you see this warning with "Hibearnate itself", it is an error in this app. Report it.
+
+The app reads this from the System log. Microsoft does not document the reason numbers of Kernel-Power 42, so the text always gives the number.
 
 ### Keep the screen on
 
@@ -117,7 +145,7 @@ Auto checks every 10 seconds. Auto keeps the laptop awake if one of these is tru
 
 A Claude session is a `claude.exe` process or a `node.exe` process that runs the Claude Code `cli.js`. The VS Code extension uses `claude.exe`. The `claude` command from `npm install -g` uses `node.exe`.
 
-One signal is enough. Auto goes back to Away after 10 minutes with no signal. Auto stays awake for a maximum of 3 hours at a time. After that, it stays in Away until all signals are quiet. While a signal is busy, the tooltip shows its name after "cap", for example "Auto, Away (cap; agent-dashboard-4787)".
+One signal is enough. Auto goes back to Away after 10 minutes with no signal. Auto stays awake for a maximum of 3 hours at a time. After that, it stays in Away until all signals are quiet, or until you use the laptop again after it slept for 10 minutes or more. The time that the laptop sleeps does not count toward the 3 hours. To start the 3 hours again at once, click **Auto** in the tray menu. While a signal is busy, the tooltip shows its name after "cap", for example "Auto, Away (cap; agent-dashboard-4787)".
 
 Each signal has a gap:
 
@@ -327,6 +355,77 @@ The read stops after 500 ms. If the read fails, the app writes one warning to th
 
 The self-test shows the thermal hibernates of the last 90 days.
 
+### Warnings
+
+The app looks for problems at each check, every 10 seconds. It writes each new problem to the log as `ALERT`, and it shows a notification. If the screen is off, the notification waits until the screen comes on. The app shows a notification for the same problem at most one time in 4 hours.
+
+| Id | Problem | Ends |
+| --- | --- | --- |
+| `memory` | For 2 minutes, 95% of the RAM is in use, or 90% of the memory that Windows can give is committed. The text names the 3 programs that use the most. | Below 90% and 85% |
+| `disk` | The system disk has less than 5 GB free. | At 6 GB |
+| `battery` | The battery is at 25% or less while the app keeps the laptop awake. | When the laptop is on AC, or the app goes to Away |
+| `cap-soon` | Auto reaches its 3-hour limit in 15 minutes or less, and a tool is busy. | At the limit, or after 10 minutes with no signal |
+| `capped` | Auto reached its limit, and a tool is still busy. | See [How Auto decides](#how-auto-decides) |
+| `resleep` | The laptop went to sleep again right after a wake. | After 24 hours |
+| `heat` | The laptop hibernated because of heat. | After 24 hours |
+| `display-loop` | The screen turns off and on again by itself. | After 30 quiet minutes |
+| `settings` | A different program changed the power settings of the app. For example, the lid can do nothing although the app shows Away. | When the settings are correct again |
+| `stopped` | The app was stopped by force while it kept the laptop awake. | After 24 hours |
+| `app-errors` | A part of the app fails again and again. The other parts continue. | When the part works again |
+| `baseline` | The app could not record the original settings, so it changes nothing. | When the record is written |
+
+If you get the `settings` warning, choose the mode again in the tray menu. Then the app writes its settings again. The app does not do this by itself, because a new power plan can be your choice.
+
+To change the limits, change the values in the `$Config` block.
+
+### Status file
+
+The app writes what it does to `%LOCALAPPDATA%\Hibearnate\status.json`. The [agent dashboard](https://github.com/mattcowan/agent-status-dashboard) shows this. Other tools on the laptop can read the file too.
+
+The app writes the file at each change, and at least one time each minute. If `WrittenAt` is more than 3 minutes old and `Running` is `true`, the app stopped without a clean exit, or the laptop slept.
+
+```json
+{
+  "Version": 1,
+  "Running": true,
+  "Pid": 1234,
+  "StartedAt": "2026-12-24T08:00:00Z",
+  "Mode": "Auto",
+  "Effective": "KeepWorking",
+  "KeepUntil": null,
+  "Busy": "the agent dashboard",
+  "Capped": false,
+  "CapAt": "2026-12-24T14:10:00Z",
+  "HibernatePending": false,
+  "ScreenOn": false,
+  "LidOpen": true,
+  "OnAC": false,
+  "LastWakeAt": "2026-12-24T11:02:10Z",
+  "LastSleep": {
+    "At": "2026-12-24T09:30:00Z", "Kind": "hibernate", "Cause": "lid",
+    "Text": "the lid or the power button (Kernel-Power 42, reason 0)", "AwakeSeconds": 5400
+  },
+  "ThermalCount": 4,
+  "ThermalDays": 90,
+  "Alerts": [
+    { "Id": "battery", "Level": "warning", "Text": "Battery at 24% while...", "Since": "2026-12-24T11:40:00Z" }
+  ],
+  "BatteryPercent": 24,
+  "Memory": { "UsedPercent": 61, "CommitPercent": 55, "TotalMb": 32300, "FreeMb": 12600 },
+  "Disk": { "Drive": "C:", "FreeGb": 120.4, "TotalGb": 475.0 },
+  "WrittenAt": "2026-12-24T11:45:30Z"
+}
+```
+
+- All times are in UTC. A value that is not known is `null`.
+- `Mode` is `Away`, `KeepWorking` or `Auto`. `Effective` is the profile that is applied now: `Away`, `KeepWorking`, or `None` when the app changed nothing.
+- `Cause` is `lid`, `button`, `idle`, `standby`, `battery`, `heat`, `app` (this app), `program` or `other`.
+- `Level` is `warning` or `critical`.
+- `Running` is `false` after a clean exit.
+- A later version can add fields. If a field changes its meaning, `Version` changes.
+
+The file has no folder names, no window titles and no text from a session. It has program names only when the memory is almost full. The folder is in your user profile, so other users cannot read it. Administrators can.
+
 ## How it works
 
 The app changes four settings on the active power plan. It changes the AC value and the DC value together.
@@ -349,7 +448,7 @@ The Keep Working values for the lid and for sleep stay in the power plan after t
 - When Windows signs you out, restarts, or shuts down.
 - When the app stops because of an error in the script.
 
-If something stops the app by force in Keep Working, the lid stays ignored. This includes Task Manager and a crash of PowerShell itself. The next start of the app puts Away back, and the app starts at each login. To fix it at once, start the app again or run `.\Restore-Baseline.ps1`.
+If something stops the app by force in Keep Working, the lid stays ignored. This includes Task Manager and a crash of PowerShell itself. The next start of the app puts Away back and shows a warning, and the app starts at each login. The agent dashboard also shows a warning when the app stops in this way. To fix it at once, start the app again or run `.\Restore-Baseline.ps1`.
 
 The app reads and writes the settings through the `powrprof` API in `Hibearnate.cs`. It does not parse the output of `powercfg`. On some laptops, `powercfg /query` hides the lid close action, and only `powercfg /qh` shows it. The API sees hidden settings, and it does not depend on the display language.
 
@@ -363,7 +462,7 @@ Change the values in the `$Config` block at the top of `Hibearnate.ps1`. Then us
 
 To tune Auto, start the app with `-TraceAuto`. The app then writes the Auto inputs to the log at every check.
 
-To test the settings without the tray, run `.\Hibearnate.ps1 -SelfTest`. It applies both profiles, reads them back, samples the Claude Code sessions, and shows the busy reports with their problems and the watched dashboard columns. It also shows the restart commands and the errors in the list. It leaves the laptop in Away. If the tray app runs, the self-test stops with an error. Use Exit in the tray menu first.
+To test the settings without the tray, run `.\Hibearnate.ps1 -SelfTest`. It applies both profiles, reads them back, samples the Claude Code sessions, and shows the busy reports with their problems and the watched dashboard columns. It also shows the restart commands and the errors in the list, the memory use, and the sleeps of the last 24 hours with who asked for them. It leaves the laptop in Away. If the tray app runs, the self-test stops with an error. Use Exit in the tray menu first.
 
 ## Remove
 
@@ -375,7 +474,7 @@ If the script cannot stop the app, for example because the app does not answer a
 
 If a self-test runs, `Uninstall.ps1` stops with an error and changes nothing. Wait for the self-test to end, then run `Uninstall.ps1` again. The self-test puts the Away values back when it ends, and these values can replace the settings that the script put back.
 
-`Uninstall.ps1` does not remove your list of restart commands.
+`Uninstall.ps1` removes the status file. It does not remove your list of restart commands.
 
 To put back only the settings, run `.\Restore-Baseline.ps1`. This script uses `powercfg` directly, so it works if the app does not. If `powercfg` fails, the script names each setting that it did not restore.
 
@@ -386,7 +485,8 @@ The app records the original values to `%LOCALAPPDATA%\Hibearnate\baseline.json`
 | File | Purpose |
 | --- | --- |
 | `Hibearnate.ps1` | The tray app. |
-| `Hibearnate.cs` | Native helpers: power settings, the requests that keep the system and the screen on, hotkeys, lid and display events, Claude Code activity, stuck keys, the System log read for thermal hibernates. |
+| `Hibearnate.cs` | Native helpers: power settings, the requests that keep the system and the screen on, hotkeys, lid and display events, Claude Code activity, stuck keys, memory use, the System log read for sleeps and thermal hibernates. |
+| `Health.ps1` | Finds out who asked for a sleep, and decides when a problem is a warning. |
 | `BearIcon.ps1` | Draws the bear for the tray and for the shortcut icon. |
 | `Busy.ps1` | Tells Auto that a tool is busy, for a time limit. |
 | `restart-commands.example.json` | The first content of your list of restart commands. |

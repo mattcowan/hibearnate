@@ -154,6 +154,11 @@ try {
         }
     }
 
+    # The app is gone, so nothing keeps this file up to date: without the
+    # delete, the agent dashboard would show the last state for ever.
+    $statusPath = Join-Path $env:LOCALAPPDATA 'Hibearnate\status.json'
+    if (Test-Path $statusPath) { Remove-Item $statusPath -Force -ErrorAction SilentlyContinue }
+
     if (-not $KeepSettings) {
         & (Join-Path $PSScriptRoot 'Restore-Baseline.ps1')
         # After a full restore the record has done its job. Remove it, so a later

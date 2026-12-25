@@ -39,8 +39,9 @@
 .PARAMETER SelfTest
     Run the checks that need no tray (settings round trip, Claude activity
     sample, busy leases, the dashboard's watched columns, the display loop
-    counter, restart-command list with its problems), print the results and
-    exit. Leaves the machine in the Away profile.
+    counter, restart-command list with its problems, thermal hibernates,
+    memory, the sleeps of the last 24 hours with who asked for them), print
+    the results and exit. Leaves the machine in the Away profile.
 
 .PARAMETER TraceAuto
     Log the Auto inputs on every poll, to tune the CPU threshold.
@@ -55,6 +56,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -Path (Join-Path $PSScriptRoot 'Hibearnate.cs') -ReferencedAssemblies System.Windows.Forms
 . (Join-Path $PSScriptRoot 'BearIcon.ps1')
+. (Join-Path $PSScriptRoot 'Health.ps1')
 
 # ---------------------------------------------------------------- settings
 
@@ -81,12 +83,29 @@ $Config = @{
     DashboardBase           = 'http://127.0.0.1:4787'
     HibernateIdleLidClosed  = 2        # minutes idle before hibernating with the lid closed
     HibernateIdleLidOpen    = 10       # minutes idle before hibernating with the lid open
+    WakeHoldMinutes         = 15       # after a wake, this app never hibernates the laptop for this long
+    LidGraceSeconds         = 60       # Windows hibernates at a lid close by itself; this app waits this long
+                                       # before it does the same, so there are never two requests
+    ResleepMinutes          = 5        # a sleep this soon after a wake, not by the lid or a button, is a warning
+    SleepReportDelaySeconds = 15       # after a wake, before the System log is read for who asked for the sleep
+    SleepReadMs             = 5000     # limit on that read; it runs in the background, so nothing waits for it
+    SleepReadMax            = 500      # events of the last 24 hours, newest first
     BatteryFloorPercent     = 15       # at or below this on battery, Keep Working ends (Away, then idle hibernate)
     ThermalReadMs           = 500      # limit on one read of the System log (a normal read takes under 100 ms)
     ThermalHistoryDays      = 90       # thermal hibernates are counted over this many days
     ThermalRetrySeconds     = 60       # after a failed read, try again this much later
     ThermalRetries          = 5        # retries after a failed read, before waiting for the next wake
     ThermalReadMax          = 1000     # events per read, newest first (90 days on the first laptop: 89)
+    MemoryUsedPercent       = 95       # RAM in use that is a problem; over at 5 less
+    MemoryCommitPercent     = 90       # committed memory (RAM + page file) that is a problem; over at 5 less
+    MemoryHoldSeconds       = 120      # for this long without a break
+    DiskFreeGb              = 5        # free space on the system disk that is a problem; over at 1 more
+    BatteryWarnMargin       = 10       # percent above BatteryFloorPercent, while awake on battery
+    CapWarnMinutes          = 15       # before Auto reaches AutoMaxMinutes with something busy
+    DriftHoldSeconds        = 120      # the power settings are not the applied profile for this long
+    SlowCheckSeconds        = 60       # between two looks at the disk and at the power settings
+    NoteAgainHours          = 4        # the same warning shows a notification at most this often
+    StatusSeconds           = 60       # status.json is written at least this often, and at each change
     LogDir                  = Join-Path $env:LOCALAPPDATA 'Hibearnate'
 }
 $LogPath = Join-Path $Config.LogDir 'power-profiles.log'
@@ -102,6 +121,9 @@ $LeaseNamePattern = '^[A-Za-z0-9][A-Za-z0-9._-]{0,23}\z'  # \z: $ also matches b
 # System log keeps only a few weeks on some laptops, so the 90-day count needs
 # this record.
 $ThermalPath = Join-Path $Config.LogDir 'thermal-events.json'
+# What the app does and what is wrong, for the agent dashboard and any other
+# local tool. The format is in readme.md; it is a public API, like the leases.
+$StatusPath = Join-Path $Config.LogDir 'status.json'
 
 $SUB_BUTTONS = [guid]'4f971e89-eebd-4455-a8de-9e59040e7347'
 $SUB_SLEEP   = [guid]'238c9fa8-0aad-41ed-83f4-97be242c8f20'
@@ -212,18 +234,7 @@ function Test-SleepInProgress([string]$Value) {
 #              shutdown). A 107 means the hibernate ended in a resume, so a
 #              later 41 belongs to another sleep.
 function ConvertTo-ThermalHibernates([string[]]$EventXml) {
-    $events = @(foreach ($s in $EventXml) {
-        $x = [xml]$s
-        $data = @{}
-        foreach ($d in $x.GetElementsByTagName('Data')) { $data[$d.GetAttribute('Name')] = $d.InnerText }
-        $time = $x.GetElementsByTagName('TimeCreated')[0].GetAttribute('SystemTime')
-        [pscustomobject]@{
-            Id      = [int]$x.GetElementsByTagName('EventID')[0].InnerText
-            Time    = $time
-            TimeUtc = ConvertTo-UtcTime $time
-            Data    = $data
-        }
-    }) | Sort-Object TimeUtc
+    $events = @(ConvertTo-PowerEvents $EventXml)  # Health.ps1
     $heat = @($events | Where-Object { $_.Id -eq 88 })
     foreach ($h in $heat) {
         $next = $events | Where-Object { ($_.Id -eq 88 -or $_.Id -eq 107) -and $_.TimeUtc -gt $h.TimeUtc } | Select-Object -First 1
@@ -341,6 +352,12 @@ function Read-ThermalEvents([datetime]$SinceUtc) {
     return $xml
 }
 
+# What the health check and status.json say about heat.
+function Set-ThermalSummary($Events) {
+    $Thermal.Count = @($Events).Count
+    $Thermal.LastUtc = @($Events | ForEach-Object { ConvertTo-UtcTime $_.Time } | Sort-Object)[-1]
+}
+
 # Reads the System log for thermal hibernates since the last check, logs each
 # new one, and shows one note for them. Runs at start and after each wake, on
 # the UI thread; KernelPowerLog.Read limits the wait to ThermalReadMs. The
@@ -351,6 +368,8 @@ function Invoke-ThermalCheck([string]$Why) {
     $now = [datetime]::UtcNow
     $record = Read-ThermalRecord
     if ($record.Problem) { Write-Log "WARNING: $($record.Problem); starting a new record" }
+    # From the record alone, so a failed read below still has numbers.
+    Set-ThermalSummary $record.Events
     $first = $null -eq $record.LastCheck
     # 10 minutes of overlap: an event can reach the log a moment after its
     # time. The record removes the repeats.
@@ -379,6 +398,7 @@ function Invoke-ThermalCheck([string]$Why) {
     $new = @($found | Where-Object { -not $known.ContainsKey($_.Time) })
     $cut = $now.AddDays(-$Config.ThermalHistoryDays)
     $events = @(@($record.Events) + $new | Where-Object { (ConvertTo-UtcTime $_.Time) -ge $cut })
+    Set-ThermalSummary $events
     foreach ($h in $new) { Write-Log "WARNING: $(Format-ThermalLine $h)" }
     try {
         Save-ThermalRecord $now $events
@@ -1033,6 +1053,15 @@ if ($SelfTest) {
         "Thermal hibernates in the last $($Config.ThermalHistoryDays) days: $(@($heat.Events).Count) (System log read in $($heat.Ms) ms, $source)"
         foreach ($e in $heat.Events) { "  $(Format-ThermalLine $e)" }
         if ($heat.Problem) { "  PROBLEM: $($heat.Problem)" }
+        $memory = [Hibearnate.SystemHealth]::Memory()
+        "Memory: $($memory.UsedPercent)% of $($memory.TotalMb) MB in use, $($memory.CommitPercent)% committed; most: $([Hibearnate.SystemHealth]::TopMemory(3))"
+        # Waits, unlike the tray: there is no later poll here.
+        'Sleeps in the last 24 hours, and who asked for them:'
+        try {
+            $slept = @(ConvertTo-Sleeps ([Hibearnate.KernelPowerLog]::Read([int[]]$SleepEventIds, [datetime]::UtcNow.AddHours(-24), $Config.SleepReadMs, $Config.SleepReadMax)) @())
+            if ($slept.Count -eq 0) { '  (none)' }
+            foreach ($one in $slept) { "  $(Format-SleepLine $one)" }
+        } catch { "  PROBLEM: $(Format-OneLine $_.Exception.Message)" }
     } finally {
         # Release and close the handle: in an interactive shell the process
         # lives on, and an open handle would outlive this run.
@@ -1064,10 +1093,14 @@ $State = @{
     AutoCapped      = $false      # cap reached; stays Away until signals go quiet
     AutoReason      = ''
     AutoBusyNow     = ''          # signals busy at the last Auto poll ('' = none); the tooltip names them while capped
+    AutoBusyText    = ''          # the last busy signal, as words for a warning
     LeaseNames      = ''          # active lease names at the last Auto poll, to log changes
     LeaseProblems   = ''          # lease file problems at the last Auto poll, to log changes
     DashboardError  = ''          # why the last column read failed, to log changes
+    CapSlept        = $false      # the laptop slept since the cap was reached
     PendingHibernate = $false
+    LidClosedAt     = $null       # time of the last lid close, $null while the lid is open
+    Drift           = ''          # settings that are not the applied profile any more, as text
     # Keep screen on: separate from Mode, so it works with Away, Keep Working
     # and Auto. Only an execution-state request, never a power-plan write.
     ScreenOn        = $false
@@ -1078,10 +1111,16 @@ $State = @{
 $Activity = New-Object Hibearnate.ClaudeActivity 'claude.exe'
 $State.LastDisplayOn = $null
 $State.NoBaseline = $false   # true while the originals could not be recorded (no setting is changed)
-$Thermal = @{ Failures = 0; RetryAt = $null }  # failed System log reads in a row, and when to try again
+$Thermal = @{ Failures = 0; RetryAt = $null; Count = 0; LastUtc = $null }  # failed System log reads in a row, and when to try again
 $State.LastPoll = $null      # time of the last wake check (poll or lid event), to spot a wake
 $State.LastResume = $null    # time of the last wake, caps the idle time
 $DisplayLoop = New-DisplayLoopState  # display offs in the last DisplayLoopWindowMinutes, for the loop warning
+$Steps = @{}                 # poll steps that fail now, see Add-StepResult
+# Why the laptop slept. ReportedUtc: sleeps up to here are in the log already.
+$Sleep = @{ ReadAt = $null; Task = $null; ReportedUtc = [datetime]::UtcNow; OwnUtc = @(); Last = $null; Resleep = $null }
+$Health = @{ Alerts = @{}; Notes = [ordered]@{}; NotedUtc = @{}; TopMemory = ''; DiskFreeGb = $null; DiskTotalGb = $null
+    SlowUtc = $null; Memory = $null; KilledUtc = $null; StatusUtc = $null; StatusText = ''; StatusFailed = $false }
+$StartedUtc = [datetime]::UtcNow
 
 # ---------------------------------------------------------------- tray icon
 
@@ -1182,9 +1221,12 @@ function Set-Effective([string]$Name, [string]$Why) {
         Write-Log "Skipped $Name ($Why): the original settings are not recorded yet"
         return
     }
-    if ($State.Effective -eq $Name -and $Why -ne 'launch') { return }
+    # Drift: another program changed the settings since. Then "Away" again is
+    # not a no-op, it is the repair, and the warning tells the user to do it.
+    if ($State.Effective -eq $Name -and $Why -ne 'launch' -and -not $State.Drift) { return }
     $failed = Set-PowerProfile $Name
     $State.Effective = $Name
+    $State.Drift = ''
     if ($failed) {
         Write-Log "WARNING: $Name applied with errors: $($failed -join '; ')"
         Show-Note "Some $Name settings did not apply. See the log."
@@ -1212,6 +1254,7 @@ function Enter-Auto {
     $State.Mode = 'Auto'
     $State.KeepUntil = $null
     $State.AutoCapped = $false
+    $State.CapSlept = $false
     $State.PendingHibernate = $false
     # Coming from Keep Working, stay awake through one quiet period rather than
     # dropping straight to Away. Coming from Away, wait for a real busy signal.
@@ -1233,10 +1276,28 @@ function Enter-Auto {
     Update-Tray
 }
 
+# $true for WakeHoldMinutes after a wake. In that time this app never
+# hibernates the laptop, whatever ended: the user just opened it. The Away
+# timers of Windows still apply, so a laptop that woke in a bag goes back to
+# standby and then hibernates without this app.
+function Test-JustWoke {
+    if (-not $State.LastResume) { return $false }
+    return ((Get-Date) - $State.LastResume).TotalMinutes -lt $Config.WakeHoldMinutes
+}
+
 # Called whenever a keep-awake stretch ends on its own (timer, Auto, cap).
 # Arms a hibernate that fires on a later poll once nobody is using the machine.
 function Complete-Work([string]$Why) {
     Write-Log "Work ended: $Why"
+    if (Test-JustWoke) {
+        # Not armed for later either: a stretch that ends right after a wake
+        # is mostly one from before the sleep (its timer or its quiet period
+        # ran on while the laptop was off), and the user is back.
+        $State.PendingHibernate = $false
+        Write-Log "No hibernate for this: the laptop woke less than $($Config.WakeHoldMinutes) minutes ago. The Away timers apply."
+        Show-Note "$Why. Back to Away."
+        return
+    }
     $State.PendingHibernate = $true
     Show-Note "$Why. Back to Away; the machine will hibernate when idle."
     Test-PendingHibernate
@@ -1249,8 +1310,14 @@ function Invoke-Hibernate([string]$Why) {
     Set-Effective 'Away' 'before hibernate'
     Update-Tray
     Write-Log "Hibernating: $Why"
+    # So the sleep report can tell this request from another program's.
+    $Sleep.OwnUtc = @(@($Sleep.OwnUtc) + [datetime]::UtcNow | Select-Object -Last 20)
     try {
         [Hibearnate.PowerSettings]::Hibernate()
+        # SetSuspendState returns after the laptop is on again, so this is a
+        # wake. Set here and not only by the next poll: whatever runs between
+        # the two must already see it.
+        $State.LastResume = Get-Date
     } catch {
         Write-Log "ERROR: hibernate failed: $_"
         Show-Note 'Hibernate failed. See the log.'
@@ -1271,21 +1338,40 @@ function Get-EffectiveIdle {
     return $idle
 }
 
+# Real keyboard or mouse input since the last wake. A lid that opens, or a
+# wake with nobody there, is not input.
+function Test-InputSinceWake {
+    if (-not $State.LastResume) { return $true }
+    return [Hibearnate.UserIdle]::Get() -lt ((Get-Date) - $State.LastResume)
+}
+
 function Test-PendingHibernate {
     if (-not $State.PendingHibernate -or $State.Effective -ne 'Away') { return }
     # Keep screen on means someone needs the session as it is (for example a
     # screen reader test run that sends no real input). Keep the hibernate
     # pending; it is checked again when Keep screen on ends.
     if ($State.ScreenOn) { return }
+    # The hard rule, at the one place that hibernates. Update-WakeState cancels
+    # a pending hibernate at a wake and Complete-Work arms none after it, so
+    # this is the net under both.
+    if (Test-JustWoke) {
+        $State.PendingHibernate = $false
+        Write-Log 'Pending hibernate canceled: just woke'
+        return
+    }
     $idle = Get-EffectiveIdle
     $lidClosed = $Window.LidOpen -eq $false
     if ($idle.TotalSeconds -lt 60) {
-        # Someone is at the keyboard (for example docked with the lid shut), or
-        # the machine just woke. After a wake with nobody there, the Away
-        # timers still put it into standby and then hibernate.
+        # Someone is at the keyboard (for example docked with the lid shut).
         $State.PendingHibernate = $false
-        Write-Log 'Pending hibernate canceled: user active or just woke'
+        Write-Log 'Pending hibernate canceled: user active'
     } elseif ($lidClosed -and $idle.TotalMinutes -ge $Config.HibernateIdleLidClosed) {
+        # The lid was closed a moment ago, and in Away that makes Windows
+        # hibernate by itself. A second request from here at the same time can
+        # stay queued through the hibernate and put the laptop to sleep again
+        # right after the user wakes it. So Windows goes first; this one is for
+        # a lid that was already closed when the work ended.
+        if ($State.LidClosedAt -and ((Get-Date) - $State.LidClosedAt).TotalSeconds -lt $Config.LidGraceSeconds) { return }
         Invoke-Hibernate "work ended, lid closed, idle $(Format-Span $idle)"
     } elseif ($idle.TotalMinutes -ge $Config.HibernateIdleLidOpen) {
         Invoke-Hibernate "work ended, idle $(Format-Span $idle)"
@@ -1320,6 +1406,9 @@ function Update-AutoMode {
     if ($busy) {
         $State.AutoLastBusy = $now
         $State.AutoReason = $reasons -join ', '
+        # For a sentence in a warning, where "2 busy" does not read.
+        $State.AutoBusyText = if ($names.Count -eq 0) { 'a Claude session' }
+            elseif ($names[0] -like 'agent-dashboard-*') { 'the agent dashboard' } else { $names[0] }
     }
     # AutoReason keeps the last busy signal; this is only what is busy now.
     # While capped, it tells the user what holds the cap (for example a stale
@@ -1335,7 +1424,16 @@ function Update-AutoMode {
     if ($State.AutoCapped) {
         if ($quiet) {
             $State.AutoCapped = $false
+            $State.CapSlept = $false
             Write-Log 'Auto: signals quiet, time cap cleared'
+        } elseif ($State.CapSlept -and (Test-InputSinceWake)) {
+            # The cap is for a laptop that nobody looks after. It slept since,
+            # and somebody uses it again. Without this, a card that stayed busy
+            # over a night kept the cap, and the laptop went to standby 5
+            # minutes into the first task of the morning.
+            $State.AutoCapped = $false
+            $State.CapSlept = $false
+            Write-Log 'Auto: time cap cleared, the laptop slept and is in use again'
         }
         return
     }
@@ -1348,6 +1446,7 @@ function Update-AutoMode {
     } elseif ($State.Effective -eq 'KeepWorking') {
         if (($now - $State.AutoAwakeSince).TotalMinutes -ge $Config.AutoMaxMinutes) {
             $State.AutoCapped = $true
+            $State.CapSlept = $false
             Set-Effective 'Away' 'Auto: time cap reached'
             Complete-Work "Auto stayed awake for $(Format-Minutes $Config.AutoMaxMinutes)"
         } elseif ($quiet) {
@@ -1518,15 +1617,31 @@ function Read-ScreenOnMinutes {
 # first poll after a wake.
 #
 # The 3-poll threshold is a heuristic. A UI-thread stall longer than that also
-# counts as a wake. That fails safe: the only effect is that one pending
-# hibernate is canceled and the Away timers apply instead.
+# counts as a wake. That fails safe: this app does not hibernate the laptop for
+# WakeHoldMinutes, and the Away timers apply instead.
 function Update-WakeState {
     $now = Get-Date
     $woke = $false
     if ($State.LastPoll -and ($now - $State.LastPoll).TotalSeconds -gt 3 * $Config.PollSeconds) {
+        $gap = $now - $State.LastPoll
         $State.LastResume = $now
-        Write-Log "Woke after $(Format-Span ($now - $State.LastPoll)) without a check"
+        Write-Log "Woke after $(Format-Span $gap) without a check"
         $woke = $true
+        # Whatever armed it was before the sleep, and the laptop has slept.
+        if ($State.PendingHibernate) {
+            $State.PendingHibernate = $false
+            Write-Log 'Pending hibernate canceled: the laptop slept and woke'
+        }
+        # Auto's limit counts time awake, not time asleep. After a real rest it
+        # starts over. After a short gap only the gap is taken off, so a UI
+        # thread that stalls now and then cannot put the limit off for ever.
+        if ($State.AutoAwakeSince) {
+            $State.AutoAwakeSince = if ($gap.TotalMinutes -ge $Config.AutoQuietMinutes) { $now } else { $State.AutoAwakeSince + $gap }
+        }
+        if ($State.AutoCapped -and $gap.TotalMinutes -ge $Config.AutoQuietMinutes) { $State.CapSlept = $true }
+        # Who asked for that sleep: a moment later, because the last events
+        # reach the System log after the wake.
+        $Sleep.ReadAt = $now.AddSeconds($Config.SleepReportDelaySeconds)
     }
     $State.LastPoll = $now
     # A thermal hibernate ends in a wake (or, when the power went off, in a
@@ -1538,12 +1653,264 @@ function Update-WakeState {
     }
 }
 
+# ---------------------------------------------------------------- who asked for the sleep
+
+# After a wake, writes one log line for each sleep since the last report, with
+# who asked for it: the lid, a button, an idle timer, heat, this app or another
+# program. Without it, a laptop that goes back to sleep looks like a fault of
+# this app, and nothing says if it was.
+#
+# The read runs on a pool thread and this looks at it at the next poll, so the
+# UI thread never waits for the System log here.
+function Update-SleepReport {
+    if ($Sleep.Task) {
+        if (-not $Sleep.Task.IsCompleted) { return }
+        $task = $Sleep.Task
+        $Sleep.Task = $null
+        if ($task.IsFaulted) {
+            Write-Log "WARNING: could not read who asked for the last sleep: $(Format-OneLine $task.Exception.GetBaseException().Message)"
+            return
+        }
+        Write-SleepReport @(ConvertTo-Sleeps $task.Result $Sleep.OwnUtc)
+    } elseif ($Sleep.ReadAt -and (Get-Date) -ge $Sleep.ReadAt) {
+        $Sleep.ReadAt = $null
+        # 24 hours back, not only to the last report: a sleep is judged by the
+        # wake before it, and that one can be older.
+        $Sleep.Task = [Hibearnate.KernelPowerLog]::ReadLater([int[]]$SleepEventIds, [datetime]::UtcNow.AddHours(-24), $Config.SleepReadMs, $Config.SleepReadMax)
+    }
+}
+
+function Write-SleepReport($Sleeps) {
+    $new = @($Sleeps | Where-Object { $_.TimeUtc -gt $Sleep.ReportedUtc })
+    if ($new.Count -eq 0) {
+        Write-Log 'Sleep report: the System log has no sleep for this gap'
+        return
+    }
+    # A screen that comes on and goes off all night makes many short standby
+    # times. The newest ones are the ones to look at.
+    $shown = @($new | Select-Object -Last 5)
+    if ($new.Count -gt $shown.Count) { Write-Log "Sleep report: $($new.Count - $shown.Count) earlier sleeps left out" }
+    foreach ($one in $shown) { Write-Log "Sleep report: $(Format-SleepLine $one)" }
+    $Sleep.Last = $new[-1]
+    $Sleep.ReportedUtc = $new[-1].TimeUtc
+    $again = $new | Where-Object { Test-Resleep $_ } | Select-Object -Last 1
+    if ($again) {
+        Write-Log "WARNING: went to sleep again right after a wake: $(Format-SleepLine $again)"
+        $Sleep.Resleep = $again
+    }
+}
+
+# ---------------------------------------------------------------- health and status file
+
+# The settings that are not what the applied profile wrote, as text, or ''.
+# Another program (a vendor's power tool, a changed power plan) can do this,
+# and then "Away" no longer means that the lid hibernates: the laptop can stay
+# on in a bag. The app only reports it. It does not write the values again by
+# itself: two programs that both insist would change the plan all day, and a
+# different plan can be the user's choice.
+function Get-SettingsDrift {
+    if (-not $Profiles.ContainsKey($State.Effective)) { return '' }
+    $wanted = $Profiles[$State.Effective]
+    $wrong = foreach ($key in $wanted.Keys) {
+        $v = [Hibearnate.PowerSettings]::Read($Settings[$key].Sub, $Settings[$key].Id)
+        if ($v[0] -ne $wanted[$key][0] -or $v[1] -ne $wanted[$key][1]) { $key }
+    }
+    return @($wrong) -join ', '
+}
+
+# Reads one fact. $null when that fails, with the same bookkeeping as a poll
+# step: one fact that cannot be read must not hide the others.
+function Read-Fact([string]$Name, [scriptblock]$Body) {
+    $value = $null
+    $problem = ''
+    try { $value = & $Body } catch { $problem = Format-OneLine "$_" }
+    $line = Add-StepResult $Steps $Name $problem ([datetime]::UtcNow)
+    if ($line) { Write-Log $line }
+    return $value
+}
+
+# Reads the facts, turns the alerts on and off, and writes each change to the
+# log. Runs in every poll. The disk and the power settings are read once a
+# minute; memory and battery are one system call each.
+function Update-Health {
+    $nowUtc = [datetime]::UtcNow
+    if (-not $Health.SlowUtc -or [math]::Abs(($nowUtc - $Health.SlowUtc).TotalSeconds) -ge $Config.SlowCheckSeconds) {
+        $Health.SlowUtc = $nowUtc
+        $State.Drift = [string](Read-Fact 'power settings' { Get-SettingsDrift })
+        $drive = Read-Fact 'disk space' {
+            $d = New-Object System.IO.DriveInfo $env:SystemDrive
+            @{ Free = $d.AvailableFreeSpace / 1GB; Total = $d.TotalSize / 1GB }
+        }
+        $Health.DiskFreeGb = if ($drive) { [math]::Round($drive.Free, 1) } else { $null }
+        $Health.DiskTotalGb = if ($drive) { [math]::Round($drive.Total, 1) } else { $null }
+    }
+    $Health.Memory = Read-Fact 'memory' { [Hibearnate.SystemHealth]::Memory() }
+    # The list of programs takes longer than the other facts, so it is made
+    # once per warning, at the poll after the one that first sees the memory
+    # full.
+    if ($Health.Alerts['memory']) {
+        if (-not $Health.TopMemory) { $Health.TopMemory = [string](Read-Fact 'memory by program' { [Hibearnate.SystemHealth]::TopMemory(3) }) }
+    } else { $Health.TopMemory = '' }
+    $facts = @{
+        Memory = $Health.Memory; TopMemory = $Health.TopMemory
+        DiskFreeGb = $Health.DiskFreeGb; Drive = $env:SystemDrive
+        Effective = $State.Effective; NoBaseline = $State.NoBaseline; Drift = $State.Drift
+        OnAC = [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus -ne 'Offline'
+        BatteryPercent = Get-BatteryPercent
+        CapAtUtc = Get-CapTimeUtc; Capped = $State.AutoCapped
+        Busy = $State.AutoBusyText; QuietMinutes = Get-QuietMinutes
+        DisplayLoop = $DisplayLoop.Active
+        LastHeatUtc = $Thermal.LastUtc; HeatCount = $Thermal.Count
+        Resleep = $Sleep.Resleep; FailedSteps = Get-FailedSteps $Steps; KilledUtc = $Health.KilledUtc
+    }
+    foreach ($change in @(Update-Alerts $Health.Alerts $facts $nowUtc)) {
+        if ($change.Change -eq 'cleared') {
+            Write-Log "Alert over: $($change.Id)"
+            $Health.Notes.Remove($change.Id)
+            continue
+        }
+        Write-Log "ALERT $($change.Id): $($change.Text)"
+        # These have a note of their own already, from the code that found them.
+        if (@('capped', 'display-loop', 'heat', 'baseline') -contains $change.Id) { continue }
+        $last = $Health.NotedUtc[$change.Id]
+        if ($last -and ($nowUtc - $last).TotalHours -lt $Config.NoteAgainHours) { continue }
+        $Health.Notes[$change.Id] = $change.Text
+    }
+    Show-HealthNotes
+}
+
+# Shows the waiting warnings as one note. Not while the screen is off: a note
+# can go unseen there, and it must never be the thing that wakes the screen.
+# A warning that is over before the screen comes on is never shown.
+function Show-HealthNotes {
+    if ($Health.Notes.Count -eq 0 -or $Window.DisplayState -eq 0) { return }
+    $text = @($Health.Notes.Values) -join ' '
+    foreach ($id in @($Health.Notes.Keys)) { $Health.NotedUtc[$id] = [datetime]::UtcNow }
+    $Health.Notes.Clear()
+    # A balloon's text holds at most 255 characters. The log has all of it.
+    if ($text.Length -gt 255) { $text = $text.Substring(0, 252) + '...' }
+    Show-Note $text
+}
+
+# Minutes since Auto last saw a busy signal. A large number when Auto is off or
+# has seen none, so "busy" is never true then.
+function Get-QuietMinutes {
+    if ($State.Mode -ne 'Auto' -or -not $State.AutoLastBusy) { return 1e6 }
+    return ((Get-Date) - $State.AutoLastBusy).TotalMinutes
+}
+
+function Get-BatteryPercent {
+    $power = [System.Windows.Forms.SystemInformation]::PowerStatus
+    # 255 % (2.55) means unknown, for example a desktop with no battery.
+    if ($power.BatteryLifePercent -gt 1) { return $null }
+    return [int][math]::Round($power.BatteryLifePercent * 100)
+}
+
+# When Auto stops keeping the laptop awake, or $null.
+function Get-CapTimeUtc {
+    if ($State.Mode -ne 'Auto' -or $State.Effective -ne 'KeepWorking' -or -not $State.AutoAwakeSince) { return $null }
+    return $State.AutoAwakeSince.AddMinutes($Config.AutoMaxMinutes).ToUniversalTime()
+}
+
+function Format-IsoTime($Time) {
+    if (-not $Time) { return $null }
+    return $Time.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+}
+
+# Writes status.json: what the app does now and what is wrong. At each change,
+# and at least every StatusSeconds, so a reader can tell "all is well" from
+# "the app is gone" by the time in WrittenAt. Times are points in time, never
+# "minutes left", or every poll would be a change.
+#
+# A temporary file and a rename, as for the thermal record: a reader gets the
+# old text or the new one, never half of one.
+function Save-Status([bool]$Running = $true) {
+    $nowUtc = [datetime]::UtcNow
+    $body = [ordered]@{
+        Version      = 1
+        Running      = $Running
+        Pid          = $PID
+        StartedAt    = Format-IsoTime $StartedUtc
+        Mode         = $State.Mode
+        Effective    = $State.Effective
+        KeepUntil    = Format-IsoTime $State.KeepUntil
+        # Within 2 minutes: a session that runs tools is busy in one poll and
+        # not in the next, and that is no change worth a write.
+        Busy         = $(if ((Get-QuietMinutes) -lt 2) { $State.AutoBusyText } else { '' })
+        Capped       = [bool]$State.AutoCapped
+        CapAt        = Format-IsoTime (Get-CapTimeUtc)
+        HibernatePending = [bool]$State.PendingHibernate
+        ScreenOn     = [bool]$State.ScreenOn
+        LidOpen      = $Window.LidOpen
+        OnAC         = [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus -ne 'Offline'
+        LastWakeAt   = Format-IsoTime $State.LastResume
+        LastSleep    = $(if ($Sleep.Last) { [ordered]@{
+            At = Format-IsoTime $Sleep.Last.TimeUtc; Kind = $Sleep.Last.Kind; Cause = $Sleep.Last.Cause
+            Text = $Sleep.Last.Text; AwakeSeconds = $Sleep.Last.AwakeSeconds } } else { $null })
+        ThermalCount = $Thermal.Count
+        ThermalDays  = $Config.ThermalHistoryDays
+        Alerts       = @($Health.Alerts.Values | Where-Object { $_.Active } | Sort-Object { $_.Id } | ForEach-Object {
+            [ordered]@{ Id = $_.Id; Level = $_.Level; Text = $_.Text; Since = Format-IsoTime $_.Since } })
+    }
+    # The numbers below move all the time, so they alone are not a change.
+    $text = ConvertTo-Json -Depth 5 -Compress $body
+    $due = -not $Health.StatusUtc -or [math]::Abs(($nowUtc - $Health.StatusUtc).TotalSeconds) -ge $Config.StatusSeconds
+    if ($text -eq $Health.StatusText -and -not $due) { return }
+    $memory = $Health.Memory
+    $body['BatteryPercent'] = Get-BatteryPercent
+    $body['Memory'] = if ($memory) { [ordered]@{ UsedPercent = $memory.UsedPercent; CommitPercent = $memory.CommitPercent; TotalMb = $memory.TotalMb; FreeMb = $memory.FreeMb } } else { $null }
+    $body['Disk'] = if ($null -ne $Health.DiskFreeGb) { [ordered]@{ Drive = $env:SystemDrive; FreeGb = $Health.DiskFreeGb; TotalGb = $Health.DiskTotalGb } } else { $null }
+    $body['WrittenAt'] = Format-IsoTime $nowUtc
+    $tmp = "$StatusPath.tmp"
+    try {
+        [System.IO.File]::WriteAllText($tmp, (ConvertTo-Json -Depth 5 $body))
+        if (Test-Path -LiteralPath $StatusPath) { [System.IO.File]::Replace($tmp, $StatusPath, [NullString]::Value) }
+        else { [System.IO.File]::Move($tmp, $StatusPath) }
+    } catch {
+        # A reader or a virus scanner can hold the file for a moment: the next
+        # poll tries again. Logged once per run of failures.
+        if (-not $Health.StatusFailed) { Write-Log "WARNING: could not write ${StatusPath}: $(Format-OneLine $_.Exception.Message)" }
+        $Health.StatusFailed = $true
+        return
+    }
+    $Health.StatusFailed = $false
+    $Health.StatusUtc = $nowUtc
+    $Health.StatusText = $text
+}
+
+# At the start: did the last run end without a clean exit while it kept the
+# laptop awake? Then the lid did nothing from that moment until now, and the
+# user should know (the readme calls it the one gap of the app).
+function Test-LastExit {
+    if (-not (Test-Path -LiteralPath $StatusPath)) { return }
+    try {
+        $last = [System.IO.File]::ReadAllText($StatusPath) | ConvertFrom-Json
+        if (-not $last.Running -or $last.Effective -ne 'KeepWorking') { return }
+        $Health.KilledUtc = ConvertTo-UtcTime ([string]$last.WrittenAt)
+        Write-Log "WARNING: the last run ended without a clean exit in Keep Working, after $($Health.KilledUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'))"
+    } catch {
+        Write-Log "Could not read the status of the last run: $(Format-OneLine $_.Exception.Message)"
+    }
+}
+
+# ---------------------------------------------------------------- poll
+
+# Runs one step of the poll. A step that throws is logged, and the next step
+# still runs: the battery check must not depend on the menu code.
+function Invoke-Step([string]$Name, [scriptblock]$Body) {
+    $problem = ''
+    try { & $Body } catch { $problem = Format-OneLine "$_"; if (-not $problem) { $problem = 'unknown error' } }
+    $line = Add-StepResult $Steps $Name $problem ([datetime]::UtcNow)
+    if ($line) { Write-Log $line }
+}
+
 function Invoke-Poll {
     if ($ExitEvent.WaitOne(0)) {
         Stop-App 'exit requested by Uninstall.ps1'
         return
     }
-    Update-WakeState
+    # First, and before anything that decides on idle time.
+    Invoke-Step 'wake check' { Update-WakeState }
     if ($State.NoBaseline) {
         try {
             Save-Baseline
@@ -1554,22 +1921,27 @@ function Invoke-Poll {
             # Logged once at launch; stay quiet until it works.
         }
     }
-    if ($State.Mode -eq 'KeepWorking' -and $State.KeepUntil -and (Get-Date) -ge $State.KeepUntil) {
-        Enter-Away 'timer ended'
-        Complete-Work 'Keep Working time ended'
-    } elseif ($State.Mode -eq 'Auto') {
-        Update-AutoMode
+    Invoke-Step 'mode' {
+        if ($State.Mode -eq 'KeepWorking' -and $State.KeepUntil -and (Get-Date) -ge $State.KeepUntil) {
+            Enter-Away 'timer ended'
+            Complete-Work 'Keep Working time ended'
+        } elseif ($State.Mode -eq 'Auto') {
+            Update-AutoMode
+        }
     }
-    Test-Battery
-    Test-ScreenOn   # before the hibernate check, which waits while the screen is kept on
-    Test-PendingHibernate
+    Invoke-Step 'battery check' { Test-Battery }
+    Invoke-Step 'keep screen on' { Test-ScreenOn }  # before the hibernate check, which waits while the screen is kept on
+    Invoke-Step 'hibernate check' { Test-PendingHibernate }
     # Here, not only at the next off: a loop that stopped would otherwise
     # never end, and its end would not be in the log.
-    if (Update-DisplayLoop $DisplayLoop ([datetime]::UtcNow)) { Write-Log 'Display loop ended' }
-    Update-Tray
+    Invoke-Step 'display loop' { if (Update-DisplayLoop $DisplayLoop ([datetime]::UtcNow)) { Write-Log 'Display loop ended' } }
+    Invoke-Step 'sleep report' { Update-SleepReport }
+    Invoke-Step 'health check' { Update-Health }
+    Invoke-Step 'status file' { Save-Status }
+    Invoke-Step 'tray' { Update-Tray }
     # Not while the menu is open: the rebuild disposes the submenu items under
     # the pointer. The menu's Opening event and the next poll pick it up.
-    if (-not $Menu.Visible) { Sync-RestartCommands }
+    Invoke-Step 'restart commands' { if (-not $Menu.Visible) { Sync-RestartCommands } }
 }
 
 # ---------------------------------------------------------------- Explorer restart
@@ -2042,6 +2414,7 @@ function Stop-App([string]$Why) {
     $ShowTimer.Stop()
     $RestartTimer.Stop()
     if ($Restart.Run) { Write-Log "Restart $($Restart.Run.Command.Name) canceled by exit" }
+    Save-Status $false
     $Window.Dispose()
     $Tray.Visible = $false
     [System.Windows.Forms.Application]::Exit()
@@ -2099,7 +2472,16 @@ $Window.add_LidChanged({
     try {
         Write-Log $(if ($Window.LidOpen) { 'Lid opened' } else { 'Lid closed' })
         Update-WakeState
-        if ($Window.LidOpen) { $State.PendingHibernate = $false } else { Test-PendingHibernate }
+        # Only records the time. In Away, Windows hibernates at a lid close by
+        # itself, and a second request from here raced with it. This also ran
+        # inside the window message of the lid, which a hibernate then held
+        # open until the next wake. The poll takes it from here.
+        if ($Window.LidOpen) {
+            $State.LidClosedAt = $null
+            $State.PendingHibernate = $false
+        } else {
+            $State.LidClosedAt = Get-Date
+        }
     } catch { Write-Log "ERROR: $_" }
 })
 $Window.add_DisplayChanged({
@@ -2144,6 +2526,8 @@ $Window.add_SessionEnding({
             else { Write-Log 'Session ending: Away applied' }
         }
     } catch { Write-Log "ERROR on session end: $_" }
+    # After Away, which matters more: Windows can end the process at any time.
+    try { Save-Status $false } catch { Write-Log "ERROR on session end: $_" }
 })
 $Window.RegisterPowerNotifications()
 
@@ -2165,6 +2549,7 @@ $ShowTimer.add_Tick({
 
 $null = $Activity.Sample($Config.ClaudeBusyCpuMs)  # baseline for the first Auto poll
 Write-Log "Started (pid $PID)"
+Test-LastExit
 try {
     Save-Baseline
 } catch {
@@ -2181,6 +2566,7 @@ Update-Tray
 try { Sync-RestartCommands } catch { Write-Log "ERROR loading restart commands: $_" }
 # A start can follow a thermal hibernate in which the power went off.
 try { Invoke-ThermalCheck 'start' } catch { Write-Log "ERROR in thermal check: $_" }
+try { Save-Status } catch { Write-Log "ERROR writing the status: $_" }
 $Timer.Start()
 $ShowTimer.Start()
 
@@ -2190,10 +2576,13 @@ try {
     if ($State.Effective -eq 'KeepWorking') {
         try {
             $failed = Set-PowerProfile 'Away'
+            $State.Effective = 'Away'
             if ($failed) { Write-Log "WARNING: unexpected exit, Away applied with errors: $($failed -join '; ')" }
             else { Write-Log 'Away applied on unexpected exit' }
         } catch { Write-Log "ERROR: $_" }
     }
+    # Again after a normal exit, which wrote it in Stop-App: same text.
+    try { Save-Status $false } catch { Write-Log "ERROR writing the status: $_" }
     [Hibearnate.PowerSettings]::KeepSystemAwake($false)
     [Hibearnate.PowerSettings]::KeepDisplayOn($false)  # Windows drops it at exit anyway
     try {
