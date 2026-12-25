@@ -282,7 +282,8 @@ function New-EventXml([int]$Id, [string]$Time, [hashtable]$Data = @{}) {
     $d = ($Data.Keys | ForEach-Object { "<Data Name='$_'>$([System.Security.SecurityElement]::Escape([string]$Data[$_]))</Data>" }) -join ''
     "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>$Id</EventID><TimeCreated SystemTime='2026-03-02T${Time}.0000000Z'/></System><EventData>$d</EventData></Event>"
 }
-function Get-Sleeps([string[]]$Xml, $Own = @()) { @(ConvertTo-Sleeps $Xml $Own) }
+# The comma keeps one sleep an array: a single object has no Count in 5.1.
+function Get-Sleeps([string[]]$Xml, $Own = @()) { , @(ConvertTo-Sleeps $Xml $Own) }
 
 $Scenario = 'who asked for a sleep'
 $s = Get-Sleeps @((New-EventXml 42 '10:00:00' @{ Reason = '0'; TargetState = '5' }), (New-EventXml 107 '11:00:00'))
